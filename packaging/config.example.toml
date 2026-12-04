@@ -1,0 +1,40 @@
+# pibot config. The install script copies this to ~/.config/pibot/config.toml.
+# Bind stays on localhost unless you put the daemon behind a proxy you trust.
+bind = "127.0.0.1:7420"
+# data_dir = "/home/pi/.local/share/pibot"
+max_concurrent_agents = 2
+worker_threads = 2
+# Headless Pis cannot show a permission dialog. Set false to cancel tool asks.
+auto_approve_permissions = true
+# Stop idle ACP subprocesses so a quiet Pi does not keep every CLI resident.
+# 0 keeps processes warm until the daemon exits.
+idle_shutdown_secs = 120
+fallback_cooldown_secs = 600
+
+# Agents listed here are upserted on startup. `pibot agent add` still works
+# for agents that are not declared here. Prefer api_key_env over api_key.
+
+[[agents]]
+name = "coder"
+role = "You write and edit code in your workspace. When a change needs review, hand it to reviewer with a pibot handoff block."
+
+[agents.backend]
+kind = "acp"
+command = "claude-code-acp"
+args = []
+
+[agents.fallback]
+kind = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:7b"
+api_key_env = "OLLAMA_API_KEY"
+
+[[agents]]
+name = "reviewer"
+role = "You review code that other agents hand to you. Be specific about bugs and missing tests."
+
+[agents.backend]
+kind = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:7b"
+api_key_env = "OLLAMA_API_KEY"
