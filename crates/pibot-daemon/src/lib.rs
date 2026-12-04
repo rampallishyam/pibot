@@ -9,7 +9,8 @@ mod serve;
 mod state;
 
 pub use config::{
-    client_base_url, ensure_bind_is_authenticated, host_allowed, is_loopback_bind, load_config,
+    api_token_path, client_api_token, client_base_url, ensure_api_is_authenticated, host_allowed,
+    is_loopback_bind, load_config, load_or_create_api_token, read_api_token, resolve_data_dir,
     resolve_token, resolve_workspace, Config, DeclaredAgent, RuntimeConfig,
 };
 pub use http::router;

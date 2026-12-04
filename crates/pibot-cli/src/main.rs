@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Context};
 use clap::{Args, Parser, Subcommand};
 use pibot_core::BackendConfig;
-use pibot_daemon::{client_base_url, load_config, resolve_token, RuntimeConfig};
+use pibot_daemon::{
+    api_token_path, client_api_token, client_base_url, load_config, resolve_data_dir, RuntimeConfig,
+};
 use serde_json::{json, Value};
 
 #[derive(Parser)]
@@ -33,7 +35,7 @@ enum Cmd {
         bind: Option<String>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Listen on a non-loopback address without a bearer token.
+        /// Disable API authentication. Anyone who can reach the daemon can register an agent and run a command.
         #[arg(long)]
         insecure: bool,
     },
@@ -157,7 +159,8 @@ fn run_daemon(
 
 async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
     let config = load_config(None)?;
-    let token = resolve_token(config.token.as_deref());
+    let token = client_api_token(&config)?;
+    let data_dir = resolve_data_dir(&config);
     let remote = match &cmd {
         Cmd::Agent { remote, .. } => remote.clone(),
         Cmd::Send { remote, .. } => remote.clone(),
@@ -167,6 +170,7 @@ async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
     };
     let base = client_base_url(&config, remote.server.as_deref())?;
     let token = token.as_deref();
+    let token_file = api_token_path(&data_dir);
     match cmd {
         Cmd::Daemon { .. } => unreachable!("daemon is handled outside the client runtime"),
         Cmd::Agent { action, .. } => match action {
@@ -193,7 +197,8 @@ async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     "backend": backend,
                     "fallback": fallback,
                 });
-                let created = send(&base, token, "POST", "/api/agents", Some(body)).await?;
+                let created =
+                    send(&base, token, &token_file, "POST", "/api/agents", Some(body)).await?;
                 let label = created["active_backend"]
                     .as_str()
                     .or(created["backend"].as_str())
@@ -204,7 +209,7 @@ async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                 );
             }
             AgentCmd::List => {
-                let agents = send(&base, token, "GET", "/api/agents", None).await?;
+                let agents = send(&base, token, &token_file, "GET", "/api/agents", None).await?;
                 let agents = agents.as_array().cloned().unwrap_or_default();
                 if agents.is_empty() {
                     println!("no agents");
@@ -226,13 +231,22 @@ async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                 }
             }
             AgentCmd::Rm { name } => {
-                send(&base, token, "DELETE", &format!("/api/agents/{name}"), None).await?;
+                send(
+                    &base,
+                    token,
+                    &token_file,
+                    "DELETE",
+                    &format!("/api/agents/{name}"),
+                    None,
+                )
+                .await?;
                 println!("removed {name}");
             }
             AgentCmd::Reset { name } => {
                 let agent = send(
                     &base,
                     token,
+                    &token_file,
                     "POST",
                     &format!("/api/agents/{name}/reset-backend"),
                     None,
@@ -248,6 +262,7 @@ async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             let reply = send(
                 &base,
                 token,
+                &token_file,
                 "POST",
                 &format!("/api/agents/{name}/messages"),
                 Some(json!({"text": text})),
@@ -257,7 +272,7 @@ async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Tasks { action, .. } => match action {
             None => {
-                let tasks = send(&base, token, "GET", "/api/tasks", None).await?;
+                let tasks = send(&base, token, &token_file, "GET", "/api/tasks", None).await?;
                 let tasks = tasks.as_array().cloned().unwrap_or_default();
                 if tasks.is_empty() {
                     println!("no tasks");
@@ -281,6 +296,7 @@ async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                 let task = send(
                     &base,
                     token,
+                    &token_file,
                     "POST",
                     "/api/tasks",
                     Some(json!({"assignee": assignee, "title": title, "body": body})),
@@ -297,6 +313,7 @@ async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             let events = send(
                 &base,
                 token,
+                &token_file,
                 "GET",
                 &format!("/api/logs?limit={limit}"),
                 None,
@@ -377,6 +394,7 @@ fn optional_backend(
 async fn send(
     base: &str,
     token: Option<&str>,
+    token_file: &std::path::Path,
     method: &str,
     path: &str,
     body: Option<Value>,
@@ -398,6 +416,12 @@ async fn send(
         return Ok(Value::Null);
     }
     let text = response.text().await.context("read response")?;
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(anyhow!(
+            "{text}\nThe daemon requires a bearer token. Set PIBOT_TOKEN, set `token` in the config, or read {}.",
+            token_file.display()
+        ));
+    }
     if !status.is_success() {
         return Err(anyhow!("{text}"));
     }

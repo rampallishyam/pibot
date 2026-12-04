@@ -4,7 +4,10 @@ use pibot_core::Error;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{ensure_bind_is_authenticated, is_loopback_bind, RuntimeConfig};
+use crate::config::{
+    api_token_path, ensure_api_is_authenticated, is_loopback_bind, load_or_create_api_token,
+    RuntimeConfig,
+};
 use crate::http::router;
 use crate::state::build_state;
 
@@ -16,12 +19,33 @@ pub fn init_tracing() {
         .try_init();
 }
 
-pub async fn run(config: RuntimeConfig) -> Result<(), Error> {
+pub async fn run(mut config: RuntimeConfig) -> Result<(), Error> {
     init_tracing();
-    ensure_bind_is_authenticated(&config.bind, config.token.as_deref(), config.insecure)?;
+    if config.insecure {
+        config.token = None;
+        eprintln!(
+            "warning: API authentication is disabled (--insecure or insecure = true). Anyone who can reach {} can register an agent and run a command.",
+            config.bind
+        );
+    } else if config
+        .token
+        .as_deref()
+        .is_none_or(|token| token.trim().is_empty())
+    {
+        let path = api_token_path(&config.data_dir);
+        let token = load_or_create_api_token(&config.data_dir)?;
+        config.token = Some(token);
+        eprintln!("pibot API token file: {} (mode 0600)", path.display());
+    } else {
+        eprintln!(
+            "pibot API authentication is using PIBOT_TOKEN or the config token (not {})",
+            api_token_path(&config.data_dir).display()
+        );
+    }
+    ensure_api_is_authenticated(config.token.as_deref(), config.insecure)?;
     if !is_loopback_bind(&config.bind) {
         tracing::warn!(
-            "SECURITY: pibot is listening on non-loopback address {}. Registering an agent runs whatever command you give it. Keep a bearer token set and list every Host you expect in allowed_hosts.",
+            "SECURITY: pibot is listening on non-loopback address {}. Registering an agent runs whatever command you give it. Keep the API token private and list every Host you expect in allowed_hosts.",
             config.bind
         );
     }
@@ -36,10 +60,11 @@ pub async fn run(config: RuntimeConfig) -> Result<(), Error> {
     let bound = listener
         .local_addr()
         .map_err(|err| Error::Message(err.to_string()))?;
-    tracing::info!(
+    eprintln!(
         "pibot {} listening on http://{bound}",
         env!("CARGO_PKG_VERSION")
     );
+    tracing::info!("pibot listening on http://{bound}");
     let app = router(state.clone());
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

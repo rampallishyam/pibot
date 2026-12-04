@@ -17,6 +17,8 @@ use pibot_core::sandbox_path;
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_FILE_BYTES: usize = 1024 * 1024;
+/// How long a process group may ignore SIGTERM before the daemon sends SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum AcpError {
@@ -81,6 +83,12 @@ impl AcpClient {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        // New process group so shutdown can signal the agent and every
+        // grandchild that did not leave the group. PGID 0 means the child's pid.
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+        }
         let mut child = command
             .spawn()
             .map_err(|e| AcpError::Process(format!("failed to spawn {}: {e}", spec.command)))?;
@@ -315,25 +323,154 @@ impl Drop for AcpClient {
             }
         }
         if let Ok(mut slot) = self.child.try_lock() {
-            if let Some(mut child) = slot.take() {
-                let _ = child.start_kill();
+            if let Some(child) = slot.take() {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
-                        let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                        let mut child = child;
+                        reap_child(&mut child).await;
                     });
+                } else {
+                    reap_child_blocking(child);
                 }
             }
         }
     }
 }
 
+/// SIGTERM the agent's process group, then SIGKILL if it is still alive,
+/// and always `wait` the direct child so it cannot stay a zombie.
 async fn reap_child(child: &mut Child) {
-    if child.try_wait().ok().flatten().is_some() {
-        return;
+    let pid = child.id();
+    // If this future is cancelled, the guard SIGKILLs the group. A finished
+    // reap disarms it so a reused pid is not signaled later.
+    let mut guard = GroupKill::arm(pid);
+    signal_group(pid, GroupSignal::Term);
+    let reaped = wait_for_exit(child, TERM_GRACE).await;
+    if !reaped || group_alive(pid) {
+        signal_group(pid, GroupSignal::Kill);
+        if !reaped {
+            let _ = child.start_kill();
+            let exited = wait_for_exit(child, Duration::from_secs(5)).await;
+            if !exited {
+                let _ = child.wait().await;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while group_alive(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
-    if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+    if !group_alive(pid) {
+        guard.disarm();
+    }
+}
+
+async fn wait_for_exit(child: &mut Child, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+fn reap_child_blocking(mut child: Child) {
+    let pid = child.id();
+    signal_group(pid, GroupSignal::Term);
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if start.elapsed() >= TERM_GRACE => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let reaped = child.try_wait().ok().flatten().is_some();
+    if !reaped || group_alive(pid) {
+        signal_group(pid, GroupSignal::Kill);
         let _ = child.start_kill();
-        let _ = timeout(Duration::from_secs(1), child.wait()).await;
+    }
+    std::thread::spawn(move || loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    });
+}
+
+enum GroupSignal {
+    Term,
+    Kill,
+}
+
+struct GroupKill {
+    pid: Option<u32>,
+}
+
+impl GroupKill {
+    fn arm(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        signal_group(self.pid, GroupSignal::Kill);
+    }
+}
+
+fn signal_group(pid: Option<u32>, signal: GroupSignal) {
+    #[cfg(unix)]
+    {
+        let Some(pid) = pid else {
+            return;
+        };
+        let Ok(raw) = i32::try_from(pid) else {
+            return;
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+            return;
+        };
+        let signal = match signal {
+            GroupSignal::Term => rustix::process::Signal::Term,
+            GroupSignal::Kill => rustix::process::Signal::Kill,
+        };
+        let _ = rustix::process::kill_process_group(pid, signal);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, signal);
+    }
+}
+
+fn group_alive(pid: Option<u32>) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(pid) = pid else {
+            return false;
+        };
+        let Ok(raw) = i32::try_from(pid) else {
+            return false;
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+            return false;
+        };
+        rustix::process::test_kill_process_group(pid).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -598,5 +735,126 @@ mod tests {
             permission_outcome(false, &params)["outcome"]["outcome"],
             "cancelled"
         );
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        let Ok(raw) = i32::try_from(pid) else {
+            return false;
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+            return false;
+        };
+        rustix::process::test_kill_process(pid).is_ok()
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pidfile(path: &std::path::Path) -> u32 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    if pid > 0 {
+                        return pid;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("pid file was not written: {}", path.display());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_spawn_kills_the_process_group_and_reaps() {
+        let dir = std::env::temp_dir().join(format!(
+            "pibot-reap-fast-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child_file = dir.join("child.pid");
+        let grand_file = dir.join("grand.pid");
+        let script = format!(
+            "echo $$ > '{}'; sleep 300 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+            child_file.display(),
+            grand_file.display()
+        );
+        assert!(
+            AcpClient::spawn(SpawnSpec {
+                command: "sh".into(),
+                args: vec!["-c".into(), script],
+                env: vec![],
+                cwd: dir.clone(),
+                auto_approve: false,
+            })
+            .await
+            .is_err(),
+            "shell is not an ACP agent"
+        );
+        let child_pid = std::fs::read_to_string(&child_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let grand_pid = std::fs::read_to_string(&grand_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(
+            !process_alive(child_pid),
+            "child {child_pid} was not reaped"
+        );
+        assert!(
+            !process_alive(grand_pid),
+            "grandchild {grand_pid} survived the process group"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_sigkills_a_group_that_ignores_sigterm() {
+        let dir = std::env::temp_dir().join(format!(
+            "pibot-reap-kill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child_file = dir.join("child.pid");
+        let grand_file = dir.join("grand.pid");
+        let script = format!(
+            "echo $$ > '{child}'; trap '' TERM; sh -c 'trap \"\" TERM; echo $$ > \"{grand}\"; while true; do sleep 30; done' >/dev/null 2>&1 & while true; do sleep 30; done",
+            child = child_file.display(),
+            grand = grand_file.display()
+        );
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn shell");
+        let child_pid = wait_for_pidfile(&child_file).await;
+        let grand_pid = wait_for_pidfile(&grand_file).await;
+        reap_child(&mut child).await;
+        assert!(!process_alive(child_pid), "child {child_pid} still alive");
+        assert!(
+            !process_alive(grand_pid),
+            "grandchild {grand_pid} ignored SIGKILL"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

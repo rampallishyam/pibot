@@ -46,3 +46,5 @@ sed "s|^ExecStart=@BIN@ daemon|ExecStart=${PREFIX}/bin/pibot daemon|" \
 echo "installed ${PREFIX}/bin/pibot"
 echo "start it with: systemctl --user enable --now pibot"
 echo "or, in the foreground: ${PREFIX}/bin/pibot daemon"
+echo "on first start the daemon writes an API token to ${DATA_HOME}/pibot/api-token (mode 0600)"
+echo "the pibot CLI reads that file; the web UI needs ?access_token=<token>"

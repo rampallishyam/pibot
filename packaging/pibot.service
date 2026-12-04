@@ -10,6 +10,10 @@
 # Prefer absolute paths for agent commands in config.toml. systemd does not
 # use your login shell's PATH unless you set it:
 # Environment=PATH=/usr/local/bin:/usr/bin:/bin
+#
+# First start writes an API token to $XDG_DATA_HOME/pibot/api-token (or
+# ~/.local/share/pibot/api-token), mode 0600, and requires it on every
+# request. Leave authentication enabled.
 [Unit]
 Description=pibot agent team daemon
 Documentation=https://github.com/rampallishyam/pibot

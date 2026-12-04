@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 pibot-core.workspace = true
+rustix = { version = "0.38", default-features = false, features = ["process"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
