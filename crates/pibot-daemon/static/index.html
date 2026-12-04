@@ -111,6 +111,17 @@
     const $ = (id) => document.getElementById(id);
     let current = null;
 
+    (function captureToken() {
+      const params = new URLSearchParams(window.location.search);
+      const fromQuery = params.get("access_token");
+      if (!fromQuery) return;
+      sessionStorage.setItem("pibot_token", fromQuery);
+      params.delete("access_token");
+      const rest = params.toString();
+      const next = window.location.pathname + (rest ? "?" + rest : "") + window.location.hash;
+      history.replaceState(null, "", next);
+    })();
+
     function token() {
       return sessionStorage.getItem("pibot_token") || "";
     }
@@ -131,6 +142,7 @@
           sessionStorage.setItem("pibot_token", entered);
           opts.headers = authHeaders(options && options.headers);
           res = await fetch(url, opts);
+          openStream();
         }
       }
       const data = await res.json().catch(() => ({}));
@@ -258,12 +270,17 @@
       return next;
     }
 
-    const streamUrl = token()
-      ? "/api/events?access_token=" + encodeURIComponent(token())
-      : "/api/events";
-    const stream = new EventSource(streamUrl);
-    stream.onmessage = () => { scheduleRefresh(); };
-    stream.onerror = () => {};
+    function openStream() {
+      if (window.__pibotStream) window.__pibotStream.close();
+      const streamUrl = token()
+        ? "/api/events?access_token=" + encodeURIComponent(token())
+        : "/api/events";
+      const stream = new EventSource(streamUrl);
+      window.__pibotStream = stream;
+      stream.onmessage = () => { scheduleRefresh(); };
+      stream.onerror = () => {};
+    }
+    openStream();
     scheduleRefresh();
   </script>
 </body>
