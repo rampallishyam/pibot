@@ -111,8 +111,28 @@
     const $ = (id) => document.getElementById(id);
     let current = null;
 
+    function token() {
+      return sessionStorage.getItem("pibot_token") || "";
+    }
+
+    function authHeaders(extra) {
+      const headers = Object.assign({}, extra || {});
+      if (token()) headers.authorization = "Bearer " + token();
+      return headers;
+    }
+
     async function getJson(url, options) {
-      const res = await fetch(url, options);
+      const opts = Object.assign({}, options || {});
+      opts.headers = authHeaders(opts.headers);
+      let res = await fetch(url, opts);
+      if (res.status === 401) {
+        const entered = window.prompt("pibot bearer token");
+        if (entered) {
+          sessionStorage.setItem("pibot_token", entered);
+          opts.headers = authHeaders(options && options.headers);
+          res = await fetch(url, opts);
+        }
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || res.statusText);
       return data;
@@ -138,7 +158,7 @@
         const label = document.createElement("strong");
         label.textContent = agent.name;
         const meta = document.createElement("small");
-        const active = agent.active_slot === "fallback" && agent.fallback ? agent.fallback : agent.backend;
+        const active = agent.active_backend || agent.backend;
         meta.textContent = active + (agent.active_slot === "fallback" ? " · fallback" : "");
         button.append(label, document.createElement("br"), meta);
         button.onclick = () => { current = agent.name; scheduleRefresh(); };
@@ -238,7 +258,10 @@
       return next;
     }
 
-    const stream = new EventSource("/api/events");
+    const streamUrl = token()
+      ? "/api/events?access_token=" + encodeURIComponent(token())
+      : "/api/events";
+    const stream = new EventSource(streamUrl);
     stream.onmessage = () => { scheduleRefresh(); };
     stream.onerror = () => {};
     scheduleRefresh();

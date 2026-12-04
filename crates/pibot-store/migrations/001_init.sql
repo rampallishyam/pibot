@@ -6,6 +6,7 @@ CREATE TABLE agents (
     backend_json TEXT NOT NULL,
     fallback_json TEXT,
     active_slot TEXT NOT NULL,
+    fallback_since TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

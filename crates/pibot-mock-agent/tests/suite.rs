@@ -26,7 +26,28 @@ fn mock_bin() -> String {
     panic!("mock-acp-agent was not built next to the test binary");
 }
 
-fn temp_dir(label: &str) -> PathBuf {
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+fn temp_dir(label: &str) -> TempDir {
     static N: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "pibot-suite-{}-{}-{}",
@@ -35,7 +56,7 @@ fn temp_dir(label: &str) -> PathBuf {
         N.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&path).unwrap();
-    path
+    TempDir(path)
 }
 
 fn acp(env: &[(&str, &str)]) -> Value {
@@ -54,6 +75,10 @@ fn acp(env: &[(&str, &str)]) -> Value {
 async fn boot(dir: &std::path::Path, max_concurrent: usize) -> String {
     let mut config = RuntimeConfig::ephemeral(dir.to_path_buf());
     config.max_concurrent_agents = max_concurrent;
+    boot_config(config).await
+}
+
+async fn boot_config(config: RuntimeConfig) -> String {
     let state = build_state(config).await.expect("state");
     let app = router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -67,8 +92,24 @@ async fn boot(dir: &std::path::Path, max_concurrent: usize) -> String {
 }
 
 async fn request(method: &str, url: &str, body: Option<Value>) -> (u16, Value) {
+    request_as(method, url, body, None, None).await
+}
+
+async fn request_as(
+    method: &str,
+    url: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+    host: Option<&str>,
+) -> (u16, Value) {
     let client = reqwest::Client::new();
     let mut req = client.request(method.parse().unwrap(), url);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    if let Some(host) = host {
+        req = req.header("host", host);
+    }
     if let Some(body) = body {
         req = req.json(&body);
     }
@@ -165,6 +206,10 @@ async fn rate_limit_switches_to_fallback_and_keeps_workspace() {
     let (status, agent) = request("GET", &format!("{base}/api/agents/coder"), None).await;
     assert_eq!(status, 200);
     assert_eq!(agent["active_slot"], "fallback");
+    assert!(agent["active_backend"]
+        .as_str()
+        .unwrap()
+        .starts_with("acp:"));
     let (status, logs) = request("GET", &format!("{base}/api/logs?limit=50"), None).await;
     assert_eq!(status, 200);
     let logs = logs.as_array().unwrap();
@@ -378,7 +423,20 @@ async fn openai_backend_and_rate_limit_fallback() {
     assert!(reply["reply"].as_str().unwrap().contains("use the backup"));
     let (_, agent) = request("GET", &format!("{base}/api/agents/hybrid"), None).await;
     assert_eq!(agent["active_slot"], "fallback");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(agent["backend"], "openai:busy");
+    assert!(agent["active_backend"]
+        .as_str()
+        .unwrap()
+        .starts_with("acp:"));
+    let (status, reset) = request(
+        "POST",
+        &format!("{base}/api/agents/hybrid/reset-backend"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{reset}");
+    assert_eq!(reset["active_slot"], "primary");
+    assert_eq!(reset["active_backend"], "openai:busy");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -417,5 +475,179 @@ async fn sse_and_websocket_emit_events() {
         .expect("websocket error");
     let text = frame.to_text().unwrap();
     assert!(text.contains("agent.added"), "{text}");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_and_host_guard_block_unauthenticated_and_rebind() {
+    let dir = temp_dir("auth");
+    let mut config = RuntimeConfig::ephemeral(dir.to_path_buf());
+    config.token = Some("s3cret".into());
+    config.allowed_hosts = vec!["pi.local".into()];
+    let base = boot_config(config).await;
+    let (status, _) = request("GET", &format!("{base}/api/health"), None).await;
+    assert_eq!(status, 401);
+    let (status, health) = request_as(
+        "GET",
+        &format!("{base}/api/health"),
+        None,
+        Some("s3cret"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{health}");
+    assert_eq!(health["ok"], true);
+    let (status, denied) = request_as(
+        "GET",
+        &format!("{base}/api/health"),
+        None,
+        Some("s3cret"),
+        Some("evil.example"),
+    )
+    .await;
+    assert_eq!(status, 421, "{denied}");
+    let page = reqwest::get(format!("{base}/")).await.unwrap();
+    assert!(page.status().is_success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workspace_rejects_system_dirs_and_parent_segments() {
+    let dir = temp_dir("ws");
+    let base = boot(&dir, 2).await;
+    let (status, body) = request(
+        "POST",
+        &format!("{base}/api/agents"),
+        Some(json!({
+            "name": "coder",
+            "role": "files",
+            "workspace": "/etc",
+            "backend": acp(&[]),
+        })),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = request(
+        "POST",
+        &format!("{base}/api/agents"),
+        Some(json!({
+            "name": "coder",
+            "role": "files",
+            "workspace": "../outside",
+            "backend": acp(&[]),
+        })),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, created) = request(
+        "POST",
+        &format!("{base}/api/agents"),
+        Some(json!({
+            "name": "coder",
+            "role": "files",
+            "workspace": "safe",
+            "backend": acp(&[]),
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let workspace = created["workspace"].as_str().unwrap();
+    assert!(workspace.contains("/workspaces/safe"), "{workspace}");
+    assert!(!workspace.contains(".."), "{workspace}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xai_compatible_backend_sends_model_and_env_api_key() {
+    let dir = temp_dir("xai");
+    let base = boot(&dir, 2).await;
+    let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Value::Null));
+    let seen_auth = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let body_slot = seen.clone();
+    let auth_slot = seen_auth.clone();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let body_slot = body_slot.clone();
+                let auth_slot = auth_slot.clone();
+                async move {
+                    *body_slot.lock().await = body.clone();
+                    if let Some(value) = headers.get(axum::http::header::AUTHORIZATION) {
+                        *auth_slot.lock().await = value.to_str().unwrap_or("").to_string();
+                    }
+                    axum::Json(json!({
+                        "choices": [{"message": {"role": "assistant", "content": "grok-ok"}}]
+                    }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    std::env::set_var("XAI_API_KEY", "test-xai-key");
+    add_agent(
+        &base,
+        "grok",
+        "You are Grok.",
+        json!({
+            "kind": "openai",
+            "base_url": format!("http://{addr}/v1"),
+            "model": "grok-4-fast",
+            "api_key_env": "XAI_API_KEY",
+        }),
+        None,
+    )
+    .await;
+    let (status, reply) = request(
+        "POST",
+        &format!("{base}/api/agents/grok/messages"),
+        Some(json!({"text": "hello grok"})),
+    )
+    .await;
+    std::env::remove_var("XAI_API_KEY");
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["reply"], "grok-ok");
+    assert_eq!(reply["backend"], "openai:grok-4-fast");
+    let captured = seen.lock().await.clone();
+    assert_eq!(captured["model"], "grok-4-fast");
+    assert_eq!(seen_auth.lock().await.as_str(), "Bearer test-xai-key");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_agent_processes_are_not_zombies() {
+    let dir = temp_dir("reap");
+    let base = boot(&dir, 2).await;
+    add_agent(&base, "coder", "write rust", acp(&[]), None).await;
+    let (status, _) = request(
+        "POST",
+        &format!("{base}/api/agents/coder/messages"),
+        Some(json!({"text": "hello"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = request("DELETE", &format!("{base}/api/agents/coder"), None).await;
+    assert_eq!(status, 204);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(zombie_mocks(), 0, "mock-acp-agent left a zombie");
+}
+
+fn zombie_mocks() -> usize {
+    let mut count = 0;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((comm, rest)) = stat.split_once(')') else {
+            continue;
+        };
+        let state = rest.split_whitespace().next().unwrap_or("");
+        if state == "Z" && comm.contains("mock-acp") {
+            count += 1;
+        }
+    }
+    count
 }

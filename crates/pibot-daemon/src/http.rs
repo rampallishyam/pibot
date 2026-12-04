@@ -1,7 +1,8 @@
 use std::convert::Infallible;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{from_fn_with_state, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::config::resolve_workspace;
+use crate::config::{host_allowed, resolve_workspace};
 use crate::state::AppState;
 
 pub fn router(state: AppState) -> Router {
@@ -29,12 +30,114 @@ pub fn router(state: AppState) -> Router {
         .route("/api/agents/:name/handoff", post(handoff))
         .route("/api/agents/:name/share", post(share))
         .route("/api/agents/:name/cancel", post(cancel))
+        .route("/api/agents/:name/reset-backend", post(reset_backend))
         .route("/api/tasks", get(list_tasks).post(add_task))
         .route("/api/logs", get(logs))
         .route("/api/events", get(events))
         .route("/ws", get(ws))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(from_fn_with_state(state.clone(), authenticate))
         .with_state(state)
+}
+
+async fn authenticate(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let host = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !host_allowed(host, &state.config().allowed_hosts) {
+        return (
+            StatusCode::MISDIRECTED_REQUEST,
+            Json(json!({"error": "host not allowed"})),
+        )
+            .into_response();
+    }
+    let path = request.uri().path();
+    let public_page = path == "/" || path == "/favicon.ico";
+    if !public_page
+        && !request_is_authorized(
+            state.config().token.as_deref(),
+            request.headers(),
+            request.uri().query(),
+        )
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+fn request_is_authorized(token: Option<&str>, headers: &HeaderMap, query: Option<&str>) -> bool {
+    let Some(token) = token else {
+        return true;
+    };
+    if let Some(header) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some(presented) = header.strip_prefix("Bearer ") {
+            if tokens_match(presented, token) {
+                return true;
+            }
+        }
+    }
+    if let Some(query) = query {
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            if key == "access_token" && tokens_match(&percent_decode(value), token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn tokens_match(presented: &str, expected: &str) -> bool {
+    let presented = presented.as_bytes();
+    let expected = expected.as_bytes();
+    if presented.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in presented.iter().zip(expected) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or(""),
+                16,
+            ) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[index] == b'+' {
+            b' '
+        } else {
+            bytes[index]
+        });
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 async fn index() -> Html<&'static str> {
@@ -62,6 +165,7 @@ fn view(agent: &Agent) -> Value {
         "workspace": agent.workspace.display().to_string(),
         "active_slot": agent.active_slot,
         "backend": agent.backend.label(),
+        "active_backend": agent.label(),
         "fallback": agent.fallback.as_ref().map(BackendConfig::label),
         "created_at": agent.created_at,
     })
@@ -105,6 +209,7 @@ async fn add_agent(
         &state.config().data_dir,
         &body.name,
         body.workspace.as_deref(),
+        state.config().allow_any_workspace,
     )?;
     let agent = state
         .team()
@@ -201,6 +306,14 @@ async fn cancel(
 ) -> Result<Json<Value>, ApiError> {
     state.team().cancel(&name).await?;
     Ok(Json(json!({"ok": true})))
+}
+
+async fn reset_backend(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let agent = state.team().reset_backend(&name).await?;
+    Ok(Json(view(&agent)))
 }
 
 async fn list_tasks(

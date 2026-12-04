@@ -4,7 +4,7 @@ use pibot_core::Error;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::RuntimeConfig;
+use crate::config::{ensure_bind_is_authenticated, is_loopback_bind, RuntimeConfig};
 use crate::http::router;
 use crate::state::build_state;
 
@@ -18,6 +18,13 @@ pub fn init_tracing() {
 
 pub async fn run(config: RuntimeConfig) -> Result<(), Error> {
     init_tracing();
+    ensure_bind_is_authenticated(&config.bind, config.token.as_deref(), config.insecure)?;
+    if !is_loopback_bind(&config.bind) {
+        tracing::warn!(
+            "SECURITY: pibot is listening on non-loopback address {}. Registering an agent runs whatever command you give it. Keep a bearer token set and list every Host you expect in allowed_hosts.",
+            config.bind
+        );
+    }
     let state = build_state(config.clone()).await?;
     let addr: SocketAddr = config
         .bind

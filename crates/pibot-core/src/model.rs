@@ -215,6 +215,8 @@ pub struct Agent {
     pub backend: BackendConfig,
     pub fallback: Option<BackendConfig>,
     pub active_slot: ActiveSlot,
+    /// When the agent moved to its fallback. `None` while the primary is active.
+    pub fallback_since: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -256,6 +258,7 @@ impl NewAgent {
             backend: self.backend,
             fallback: self.fallback,
             active_slot: ActiveSlot::Primary,
+            fallback_since: None,
             created_at: ts.clone(),
             updated_at: ts,
         })

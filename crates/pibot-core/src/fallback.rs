@@ -1,5 +1,26 @@
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+
 use crate::driver::{DriverError, DriverErrorKind};
 use crate::model::{ActiveSlot, Agent};
+
+/// True when a fallback assignment is old enough that the primary should be tried again.
+pub fn cooldown_elapsed(since: Option<&str>, cooldown: Duration, now: DateTime<Utc>) -> bool {
+    if cooldown.is_zero() {
+        return true;
+    }
+    let Some(since) = since else {
+        return false;
+    };
+    let Ok(started) = DateTime::parse_from_rfc3339(since) else {
+        return true;
+    };
+    let elapsed = now.signed_duration_since(started.with_timezone(&Utc));
+    chrono::Duration::from_std(cooldown)
+        .map(|limit| elapsed >= limit)
+        .unwrap_or(true)
+}
 
 /// Move to the backup backend after a real backend failure, once.
 ///
@@ -60,5 +81,17 @@ mod tests {
             &agent(false, ActiveSlot::Primary),
             &DriverError::failed("boom")
         ));
+    }
+
+    #[test]
+    fn cooldown_waits_then_elapses() {
+        let now = Utc::now();
+        let recent = (now - chrono::Duration::seconds(30)).to_rfc3339();
+        let old = (now - chrono::Duration::minutes(30)).to_rfc3339();
+        let ten_min = Duration::from_secs(600);
+        assert!(!cooldown_elapsed(Some(&recent), ten_min, now));
+        assert!(cooldown_elapsed(Some(&old), ten_min, now));
+        assert!(!cooldown_elapsed(None, ten_min, now));
+        assert!(cooldown_elapsed(Some(&recent), Duration::ZERO, now));
     }
 }

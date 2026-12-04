@@ -9,6 +9,7 @@ auto_approve_permissions = true
 # Stop idle ACP subprocesses so a quiet Pi does not keep every CLI resident.
 # 0 keeps processes warm until the daemon exits.
 idle_shutdown_secs = 120
+fallback_cooldown_secs = 600
 
 # Agents listed here are upserted on startup. `pibot agent add` still works
 # for agents that are not declared here. Prefer api_key_env over api_key.

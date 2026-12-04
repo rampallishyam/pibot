@@ -9,7 +9,8 @@ mod serve;
 mod state;
 
 pub use config::{
-    client_base_url, load_config, resolve_workspace, Config, DeclaredAgent, RuntimeConfig,
+    client_base_url, ensure_bind_is_authenticated, host_allowed, is_loopback_bind, load_config,
+    resolve_token, resolve_workspace, Config, DeclaredAgent, RuntimeConfig,
 };
 pub use http::router;
 pub use serve::{init_tracing, run};

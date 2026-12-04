@@ -85,11 +85,33 @@ pub fn copy_shared_file(from_root: &Path, to_root: &Path, rel: &str) -> Result<P
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
 
-    fn temp_dir() -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn temp_dir() -> TempDir {
         let path = std::env::temp_dir().join(format!("pibot-sandbox-{}", uuid_like()));
         fs::create_dir_all(&path).unwrap();
-        path
+        TempDir(path)
     }
 
     fn uuid_like() -> String {
@@ -106,7 +128,6 @@ mod tests {
         fs::write(root.join("notes.txt"), b"hello").unwrap();
         let got = sandbox_path(&root, "notes.txt").unwrap();
         assert_eq!(got, root.canonicalize().unwrap().join("notes.txt"));
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -120,9 +141,6 @@ mod tests {
         assert!(sandbox_path(&root, "../secret.txt").is_err());
         assert!(sandbox_path(&root, "link").is_err());
         assert!(sandbox_path(&root, "/etc/passwd").is_err());
-
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -134,7 +152,5 @@ mod tests {
         let dest = copy_shared_file(&from, &to, "src/main.rs").unwrap();
         assert_eq!(fs::read_to_string(dest).unwrap(), "fn main() {}");
         assert!(copy_shared_file(&from, &to, "/etc/passwd").is_err());
-        let _ = fs::remove_dir_all(&from);
-        let _ = fs::remove_dir_all(&to);
     }
 }

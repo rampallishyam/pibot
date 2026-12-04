@@ -13,6 +13,7 @@ publish = false
 async-trait.workspace = true
 pibot-core.workspace = true
 rusqlite.workspace = true
+rustix = { version = "0.38", default-features = false, features = ["fs", "process"] }
 serde_json.workspace = true
 tokio.workspace = true
 

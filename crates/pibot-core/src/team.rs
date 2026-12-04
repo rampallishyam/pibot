@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{broadcast, Semaphore};
 use tracing::warn;
@@ -8,7 +9,7 @@ use tracing::warn;
 use crate::directive::{parse_directives, Directive};
 use crate::driver::{Driver, DriverError, TurnRequest, TurnResponse};
 use crate::error::Error;
-use crate::fallback::should_fallback;
+use crate::fallback::{cooldown_elapsed, should_fallback};
 use crate::model::{
     new_id, now, validate_name, ActiveSlot, Agent, Event, Message, NewAgent, Role, Task,
     TaskStatus, MAX_DIRECTIVE_DEPTH,
@@ -48,11 +49,18 @@ pub struct SendOutcome {
     pub backend: String,
 }
 
+fn with_slot(agent: &Agent, slot: ActiveSlot) -> Agent {
+    let mut copy = agent.clone();
+    copy.active_slot = slot;
+    copy
+}
+
 pub struct Team<S, D> {
     store: S,
     driver: D,
     gate: Arc<Semaphore>,
     pub bus: broadcast::Sender<Event>,
+    fallback_cooldown: Duration,
 }
 
 impl<S, D> Team<S, D>
@@ -61,12 +69,23 @@ where
     D: Driver,
 {
     pub fn new(store: S, driver: D, max_concurrent: usize, bus: broadcast::Sender<Event>) -> Self {
+        Self::with_cooldown(store, driver, max_concurrent, bus, Duration::from_secs(600))
+    }
+
+    pub fn with_cooldown(
+        store: S,
+        driver: D,
+        max_concurrent: usize,
+        bus: broadcast::Sender<Event>,
+        fallback_cooldown: Duration,
+    ) -> Self {
         let limit = max_concurrent.max(1);
         Self {
             store,
             driver,
             gate: Arc::new(Semaphore::new(limit)),
             bus,
+            fallback_cooldown,
         }
     }
 
@@ -122,6 +141,22 @@ where
     pub async fn cancel(&self, name: &str) -> Result<(), Error> {
         self.require(name).await?;
         self.driver.cancel(name).await.map_err(Error::from)
+    }
+
+    /// Move the agent back to its primary backend immediately.
+    pub async fn reset_backend(&self, name: &str) -> Result<Agent, Error> {
+        let mut agent = self.require(name).await?;
+        agent.active_slot = ActiveSlot::Primary;
+        agent.fallback_since = None;
+        agent.updated_at = now();
+        self.store.update_agent(&agent).await?;
+        self.driver.retire(&agent.name).await.map_err(Error::from)?;
+        self.emit(
+            "backend.reset",
+            &format!("{} returned to {}", agent.name, agent.backend.label()),
+        )
+        .await?;
+        Ok(agent)
     }
 
     pub async fn shutdown(&self) -> Result<(), Error> {
@@ -327,42 +362,126 @@ where
         })
     }
 
+    fn primary_cooled(&self, agent: &Agent) -> bool {
+        agent.active_slot == ActiveSlot::Fallback
+            && agent.fallback.is_some()
+            && cooldown_elapsed(
+                agent.fallback_since.as_deref(),
+                self.fallback_cooldown,
+                chrono::Utc::now(),
+            )
+    }
+
+    async fn attempt(
+        &self,
+        agent: &Agent,
+        history: &[Message],
+        prompt: &str,
+    ) -> Result<TurnResponse, DriverError> {
+        self.driver
+            .run_turn(TurnRequest {
+                agent: agent.clone(),
+                history: history.to_vec(),
+                prompt: prompt.to_string(),
+            })
+            .await
+    }
+
+    async fn mark_slot(
+        &self,
+        agent: &mut Agent,
+        slot: ActiveSlot,
+        since: Option<String>,
+    ) -> Result<(), Error> {
+        agent.active_slot = slot;
+        agent.fallback_since = since;
+        agent.updated_at = now();
+        self.store.update_agent(agent).await
+    }
+
     async fn execute(
         &self,
         agent: &Agent,
         history: &[Message],
         prompt: &str,
     ) -> Result<TurnResponse, Error> {
-        let request = TurnRequest {
-            agent: agent.clone(),
-            history: history.to_vec(),
-            prompt: prompt.to_string(),
-        };
-        match self.driver.run_turn(request).await {
+        let mut agent = agent.clone();
+        let mut tried_primary = agent.active_slot == ActiveSlot::Primary;
+
+        if self.primary_cooled(&agent) {
+            tried_primary = true;
+            let primary = with_slot(&agent, ActiveSlot::Primary);
+            match self.attempt(&primary, history, prompt).await {
+                Ok(response) => {
+                    let label = primary.label();
+                    self.mark_slot(&mut agent, ActiveSlot::Primary, None)
+                        .await?;
+                    self.emit(
+                        "backend.restore",
+                        &format!(
+                            "{} primary cooled down and answered via {label}",
+                            agent.name
+                        ),
+                    )
+                    .await?;
+                    return Ok(response);
+                }
+                Err(err) => {
+                    self.mark_slot(&mut agent, ActiveSlot::Fallback, Some(now()))
+                        .await?;
+                    self.emit(
+                        "backend.error",
+                        &format!(
+                            "{} primary still failing after cooldown: {}",
+                            agent.name, err.message
+                        ),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        match self.attempt(&agent, history, prompt).await {
             Ok(response) => Ok(response),
-            Err(err) if should_fallback(agent, &err) => {
+            Err(err) if should_fallback(&agent, &err) => {
                 let from = agent.label();
-                let mut switched = agent.clone();
-                switched.active_slot = ActiveSlot::Fallback;
-                switched.updated_at = now();
-                self.store.update_agent(&switched).await?;
-                let to = switched.label();
+                self.mark_slot(&mut agent, ActiveSlot::Fallback, Some(now()))
+                    .await?;
+                let to = agent.label();
                 self.emit(
                     "backend.fallback",
                     &format!(
                         "{} switched from {from} to {to} because {}",
-                        switched.name, err.message
+                        agent.name, err.message
                     ),
                 )
                 .await?;
-                let retry = TurnRequest {
-                    agent: switched.clone(),
-                    history: history.to_vec(),
-                    prompt: prompt.to_string(),
-                };
-                match self.driver.run_turn(retry).await {
+                match self.attempt(&agent, history, prompt).await {
                     Ok(response) => Ok(response),
-                    Err(err2) => self.fail_turn(&switched.name, err2).await,
+                    Err(err2) => self.fail_turn(&agent.name, err2).await,
+                }
+            }
+            Err(err)
+                if agent.active_slot == ActiveSlot::Fallback
+                    && !tried_primary
+                    && self.primary_cooled(&agent) =>
+            {
+                let primary = with_slot(&agent, ActiveSlot::Primary);
+                match self.attempt(&primary, history, prompt).await {
+                    Ok(response) => {
+                        self.mark_slot(&mut agent, ActiveSlot::Primary, None)
+                            .await?;
+                        self.emit(
+                            "backend.restore",
+                            &format!(
+                                "{} fallback failed ({}); primary cooldown elapsed and primary answered",
+                                agent.name, err.message
+                            ),
+                        )
+                        .await?;
+                        Ok(response)
+                    }
+                    Err(err2) => self.fail_turn(&agent.name, err2).await,
                 }
             }
             Err(err) => self.fail_turn(&agent.name, err).await,
@@ -508,6 +627,7 @@ mod tests {
     use crate::model::BackendConfig;
     use async_trait::async_trait;
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::Mutex;
@@ -677,24 +797,45 @@ mod tests {
         (team, calls, store)
     }
 
-    async fn add(team: &Team<MemStore, Script>, name: &str, fallback: bool) {
-        let dir = std::env::temp_dir().join(format!("pibot-team-{name}-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+    struct Workspace(PathBuf);
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Workspace {
+        fn new(name: &str) -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "pibot-team-{name}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    async fn add(team: &Team<MemStore, Script>, name: &str, fallback: bool) -> Workspace {
+        let workspace = Workspace::new(name);
         team.add_agent(NewAgent {
             name: name.into(),
             role: format!("{name} role"),
-            workspace: dir,
+            workspace: workspace.0.clone(),
             backend: acp("primary"),
             fallback: fallback.then(|| acp("backup")),
         })
         .await
         .unwrap();
+        workspace
     }
 
     #[tokio::test]
     async fn fallback_keeps_the_conversation_and_switches_once() {
         let (team, script, store) = team(2);
-        add(&team, "coder", true).await;
+        let _ws = add(&team, "coder", true).await;
         let outcome = team.send("coder", "FAIL please").await.unwrap();
         assert!(outcome.reply.starts_with("echo:"));
         assert_eq!(outcome.backend, "acp:backup");
@@ -710,10 +851,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fallback_retries_primary_after_cooldown_and_reset() {
+        let (team, script, store) = team(2);
+        let _ws = add(&team, "coder", true).await;
+        team.send("coder", "FAIL once").await.unwrap();
+        team.send("coder", "FAIL twice").await.unwrap();
+        assert_eq!(
+            script.lock().await.clone(),
+            vec![
+                ActiveSlot::Primary,
+                ActiveSlot::Fallback,
+                ActiveSlot::Fallback
+            ]
+        );
+
+        let mut agent = store.get_agent("coder").await.unwrap().unwrap();
+        agent.fallback_since = Some("2000-01-01T00:00:00Z".into());
+        store.update_agent(&agent).await.unwrap();
+        let outcome = team.send("coder", "FAIL after cooldown").await.unwrap();
+        assert!(outcome.reply.contains("FAIL after cooldown"));
+        assert_eq!(
+            script.lock().await.clone(),
+            vec![
+                ActiveSlot::Primary,
+                ActiveSlot::Fallback,
+                ActiveSlot::Fallback,
+                ActiveSlot::Primary,
+                ActiveSlot::Fallback,
+            ]
+        );
+
+        let reset = team.reset_backend("coder").await.unwrap();
+        assert_eq!(reset.active_slot, ActiveSlot::Primary);
+        assert!(reset.fallback_since.is_none());
+        let outcome = team.send("coder", "hello again").await.unwrap();
+        assert_eq!(outcome.backend, "acp:primary");
+        assert_eq!(
+            store.get_agent("coder").await.unwrap().unwrap().active_slot,
+            ActiveSlot::Primary
+        );
+    }
+
+    #[tokio::test]
     async fn handoff_creates_a_task_and_wakes_the_assignee() {
         let (team, _, store) = team(2);
-        add(&team, "alice", false).await;
-        add(&team, "bob", false).await;
+        let _alice = add(&team, "alice", false).await;
+        let _bob = add(&team, "bob", false).await;
         team.send("alice", "DELEGATE this").await.unwrap();
         let tasks = store.list_tasks().await.unwrap();
         assert_eq!(tasks.len(), 1);
@@ -738,19 +921,20 @@ mod tests {
         let store = MemStore::default();
         let (bus, _rx) = broadcast::channel(8);
         let gated = Arc::new(Team::new(store, driver, 2, bus));
+        let mut _workspaces = Vec::new();
         for name in ["a", "b", "c"] {
-            let dir =
-                std::env::temp_dir().join(format!("pibot-gate-{name}-{}", std::process::id()));
+            let workspace = Workspace::new(name);
             gated
                 .add_agent(NewAgent {
                     name: name.into(),
                     role: "role".into(),
-                    workspace: dir,
+                    workspace: workspace.0.clone(),
                     backend: acp("primary"),
                     fallback: None,
                 })
                 .await
                 .unwrap();
+            _workspaces.push(workspace);
         }
         let mut joins = Vec::new();
         for name in ["a", "b", "c"] {

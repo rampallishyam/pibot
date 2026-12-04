@@ -1,5 +1,15 @@
-# User systemd unit. scripts/install.sh replaces @BIN@ with the installed path.
+# User systemd unit. scripts/install.sh rewrites only the ExecStart line.
+# The @BIN@ marker in this comment is left as-is.
 # Install: systemctl --user enable --now pibot
+#
+# Do not set a small MemoryMax here. It applies to the daemon and every
+# agent process it spawns. Limit how many agents run at once with
+# max_concurrent_agents in config.toml instead.
+# MemoryMax=2G
+#
+# Prefer absolute paths for agent commands in config.toml. systemd does not
+# use your login shell's PATH unless you set it:
+# Environment=PATH=/usr/local/bin:/usr/bin:/bin
 [Unit]
 Description=pibot agent team daemon
 Documentation=https://github.com/rampallishyam/pibot
@@ -11,7 +21,6 @@ Type=simple
 ExecStart=@BIN@ daemon
 Restart=on-failure
 RestartSec=2
-MemoryMax=512M
 NoNewPrivileges=true
 
 [Install]

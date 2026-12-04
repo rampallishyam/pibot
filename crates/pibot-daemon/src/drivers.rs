@@ -65,7 +65,7 @@ impl LiveDriver {
         let inner = Arc::clone(&self.inner);
         let mut stop = inner.stop.subscribe();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            let mut tick = tokio::time::interval(reap_interval(inner.idle));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -300,6 +300,17 @@ pub(crate) fn idle_expired(last_used_ms: u64, now_ms: u64, idle: Duration) -> bo
             >= u64::try_from(idle.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Sweep often enough to notice a short idle timeout, but never faster than
+/// one second or slower than 15 seconds.
+pub(crate) fn reap_interval(idle: Duration) -> Duration {
+    if idle.is_zero() {
+        return Duration::from_secs(15);
+    }
+    idle.checked_div(2)
+        .unwrap_or(idle)
+        .clamp(Duration::from_secs(1), Duration::from_secs(15))
+}
+
 async fn reap(inner: &Inner) {
     if inner.idle.is_zero() {
         return;
@@ -346,6 +357,23 @@ mod tests {
         assert!(!idle_expired(1_000, 1_500, Duration::from_secs(0)));
         assert!(!idle_expired(1_000, 1_500, Duration::from_millis(600)));
         assert!(idle_expired(1_000, 1_700, Duration::from_millis(600)));
+    }
+
+    #[test]
+    fn reap_interval_tracks_half_the_idle_timeout() {
+        assert_eq!(reap_interval(Duration::ZERO), Duration::from_secs(15));
+        assert_eq!(
+            reap_interval(Duration::from_secs(120)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            reap_interval(Duration::from_secs(10)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            reap_interval(Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
     }
 
     #[test]

@@ -191,11 +191,8 @@ impl AcpClient {
             let mut stdin = self.inner.stdin.lock().await;
             stdin.take();
         }
-        if let Some(child) = self.child.lock().await.as_mut() {
-            if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-                let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(1), child.wait()).await;
-            }
+        if let Some(mut child) = self.child.lock().await.take() {
+            reap_child(&mut child).await;
         }
         if let Some(reader) = self.reader.lock().await.take() {
             reader.abort();
@@ -317,11 +314,26 @@ impl Drop for AcpClient {
                 task.abort();
             }
         }
-        if let Ok(mut child) = self.child.try_lock() {
-            if let Some(child) = child.as_mut() {
+        if let Ok(mut slot) = self.child.try_lock() {
+            if let Some(mut child) = slot.take() {
                 let _ = child.start_kill();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                    });
+                }
             }
         }
+    }
+}
+
+async fn reap_child(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = timeout(Duration::from_secs(1), child.wait()).await;
     }
 }
 

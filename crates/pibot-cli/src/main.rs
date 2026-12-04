@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context};
 use clap::{Args, Parser, Subcommand};
 use pibot_core::BackendConfig;
-use pibot_daemon::{client_base_url, load_config, RuntimeConfig};
+use pibot_daemon::{client_base_url, load_config, resolve_token, RuntimeConfig};
 use serde_json::{json, Value};
 
 #[derive(Parser)]
@@ -13,11 +14,15 @@ use serde_json::{json, Value};
     about = "Headless team of AI coding agents for a Raspberry Pi"
 )]
 struct Cli {
-    /// Daemon base URL. Defaults to the bind address in the config file.
-    #[arg(long, global = true)]
-    server: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Args, Clone)]
+struct Remote {
+    /// Daemon base URL. Defaults to the bind address in the config file.
+    #[arg(long)]
+    server: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -28,18 +33,35 @@ enum Cmd {
         bind: Option<String>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Listen on a non-loopback address without a bearer token.
+        #[arg(long)]
+        insecure: bool,
     },
     /// Add, list, or remove agents.
     Agent {
+        #[command(flatten)]
+        remote: Remote,
         #[command(subcommand)]
         action: AgentCmd,
     },
     /// Send a message to an agent and print the reply.
-    Send { name: String, text: String },
+    Send {
+        #[command(flatten)]
+        remote: Remote,
+        name: String,
+        text: String,
+    },
     /// List tasks, or add one with `tasks add`.
-    Tasks(TasksArgs),
+    Tasks {
+        #[command(flatten)]
+        remote: Remote,
+        #[command(subcommand)]
+        action: Option<TasksAction>,
+    },
     /// Show recent daemon events.
     Logs {
+        #[command(flatten)]
+        remote: Remote,
         #[arg(short = 'n', default_value_t = 50)]
         limit: u32,
     },
@@ -56,6 +78,9 @@ enum AgentCmd {
         command: Option<String>,
         #[arg(long)]
         arg: Vec<String>,
+        /// Environment entry for an ACP agent, as KEY=VAL. Repeat for more.
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        env: Vec<String>,
         #[arg(long)]
         openai_url: Option<String>,
         #[arg(long)]
@@ -73,12 +98,10 @@ enum AgentCmd {
     Rm {
         name: String,
     },
-}
-
-#[derive(Args)]
-struct TasksArgs {
-    #[command(subcommand)]
-    action: Option<TasksAction>,
+    /// Return an agent to its primary backend.
+    Reset {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -96,18 +119,25 @@ enum TasksAction {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Daemon { bind, data_dir } => run_daemon(bind, data_dir),
+        Cmd::Daemon {
+            bind,
+            data_dir,
+            insecure,
+        } => run_daemon(bind, data_dir, insecure),
         other => {
-            let server = cli.server;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(dispatch(other, server))
+            runtime.block_on(dispatch(other))
         }
     }
 }
 
-fn run_daemon(bind: Option<String>, data_dir: Option<PathBuf>) -> anyhow::Result<()> {
+fn run_daemon(
+    bind: Option<String>,
+    data_dir: Option<PathBuf>,
+    insecure: bool,
+) -> anyhow::Result<()> {
     let mut config = load_config(None)?;
     if let Some(bind) = bind {
         config.bind = bind;
@@ -115,7 +145,7 @@ fn run_daemon(bind: Option<String>, data_dir: Option<PathBuf>) -> anyhow::Result
     if let Some(data_dir) = data_dir {
         config.data_dir = Some(data_dir);
     }
-    let runtime_config = RuntimeConfig::from_config(config);
+    let runtime_config = RuntimeConfig::from_config(config).insecure(insecure);
     let threads = runtime_config.worker_threads;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
@@ -125,17 +155,27 @@ fn run_daemon(bind: Option<String>, data_dir: Option<PathBuf>) -> anyhow::Result
     Ok(())
 }
 
-async fn dispatch(cmd: Cmd, server: Option<String>) -> anyhow::Result<()> {
+async fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
     let config = load_config(None)?;
-    let base = client_base_url(&config, server.as_deref())?;
+    let token = resolve_token(config.token.as_deref());
+    let remote = match &cmd {
+        Cmd::Agent { remote, .. } => remote.clone(),
+        Cmd::Send { remote, .. } => remote.clone(),
+        Cmd::Tasks { remote, .. } => remote.clone(),
+        Cmd::Logs { remote, .. } => remote.clone(),
+        Cmd::Daemon { .. } => unreachable!("daemon is handled outside the client runtime"),
+    };
+    let base = client_base_url(&config, remote.server.as_deref())?;
+    let token = token.as_deref();
     match cmd {
         Cmd::Daemon { .. } => unreachable!("daemon is handled outside the client runtime"),
-        Cmd::Agent { action } => match action {
+        Cmd::Agent { action, .. } => match action {
             AgentCmd::Add {
                 name,
                 role,
                 command,
                 arg,
+                env,
                 openai_url,
                 model,
                 api_key_env,
@@ -143,7 +183,8 @@ async fn dispatch(cmd: Cmd, server: Option<String>) -> anyhow::Result<()> {
                 fallback_openai_url,
                 fallback_model,
             } => {
-                let backend = backend_from_flags(command, arg, openai_url, model, api_key_env)?;
+                let backend =
+                    backend_from_flags(command, arg, env, openai_url, model, api_key_env)?;
                 let fallback =
                     optional_backend(fallback_command, fallback_openai_url, fallback_model)?;
                 let body = json!({
@@ -152,15 +193,18 @@ async fn dispatch(cmd: Cmd, server: Option<String>) -> anyhow::Result<()> {
                     "backend": backend,
                     "fallback": fallback,
                 });
-                let created = send(&base, "POST", "/api/agents", Some(body)).await?;
+                let created = send(&base, token, "POST", "/api/agents", Some(body)).await?;
+                let label = created["active_backend"]
+                    .as_str()
+                    .or(created["backend"].as_str())
+                    .unwrap_or("backend");
                 println!(
-                    "added {} on {}",
-                    created["name"].as_str().unwrap_or(&name),
-                    created["backend"].as_str().unwrap_or("backend")
+                    "added {} on {label}",
+                    created["name"].as_str().unwrap_or(&name)
                 );
             }
             AgentCmd::List => {
-                let agents = send(&base, "GET", "/api/agents", None).await?;
+                let agents = send(&base, token, "GET", "/api/agents", None).await?;
                 let agents = agents.as_array().cloned().unwrap_or_default();
                 if agents.is_empty() {
                     println!("no agents");
@@ -169,22 +213,41 @@ async fn dispatch(cmd: Cmd, server: Option<String>) -> anyhow::Result<()> {
                 for agent in agents {
                     let fallback = agent["fallback"].as_str().unwrap_or("-");
                     println!(
-                        "{}\t{}\t{}\tfallback={}",
+                        "{}\t{}\t{}\tprimary={}\tfallback={}",
                         agent["name"].as_str().unwrap_or("?"),
                         agent["active_slot"].as_str().unwrap_or("primary"),
+                        agent["active_backend"]
+                            .as_str()
+                            .or(agent["backend"].as_str())
+                            .unwrap_or("?"),
                         agent["backend"].as_str().unwrap_or("?"),
                         fallback
                     );
                 }
             }
             AgentCmd::Rm { name } => {
-                send(&base, "DELETE", &format!("/api/agents/{name}"), None).await?;
+                send(&base, token, "DELETE", &format!("/api/agents/{name}"), None).await?;
                 println!("removed {name}");
             }
+            AgentCmd::Reset { name } => {
+                let agent = send(
+                    &base,
+                    token,
+                    "POST",
+                    &format!("/api/agents/{name}/reset-backend"),
+                    None,
+                )
+                .await?;
+                println!(
+                    "{name} active {}",
+                    agent["active_backend"].as_str().unwrap_or("primary")
+                );
+            }
         },
-        Cmd::Send { name, text } => {
+        Cmd::Send { name, text, .. } => {
             let reply = send(
                 &base,
+                token,
                 "POST",
                 &format!("/api/agents/{name}/messages"),
                 Some(json!({"text": text})),
@@ -192,9 +255,9 @@ async fn dispatch(cmd: Cmd, server: Option<String>) -> anyhow::Result<()> {
             .await?;
             println!("{}", reply["reply"].as_str().unwrap_or(""));
         }
-        Cmd::Tasks(args) => match args.action {
+        Cmd::Tasks { action, .. } => match action {
             None => {
-                let tasks = send(&base, "GET", "/api/tasks", None).await?;
+                let tasks = send(&base, token, "GET", "/api/tasks", None).await?;
                 let tasks = tasks.as_array().cloned().unwrap_or_default();
                 if tasks.is_empty() {
                     println!("no tasks");
@@ -217,6 +280,7 @@ async fn dispatch(cmd: Cmd, server: Option<String>) -> anyhow::Result<()> {
             }) => {
                 let task = send(
                     &base,
+                    token,
                     "POST",
                     "/api/tasks",
                     Some(json!({"assignee": assignee, "title": title, "body": body})),
@@ -229,8 +293,15 @@ async fn dispatch(cmd: Cmd, server: Option<String>) -> anyhow::Result<()> {
                 );
             }
         },
-        Cmd::Logs { limit } => {
-            let events = send(&base, "GET", &format!("/api/logs?limit={limit}"), None).await?;
+        Cmd::Logs { limit, .. } => {
+            let events = send(
+                &base,
+                token,
+                "GET",
+                &format!("/api/logs?limit={limit}"),
+                None,
+            )
+            .await?;
             let events = events.as_array().cloned().unwrap_or_default();
             for event in events.iter().rev() {
                 println!(
@@ -248,6 +319,7 @@ async fn dispatch(cmd: Cmd, server: Option<String>) -> anyhow::Result<()> {
 fn backend_from_flags(
     command: Option<String>,
     args: Vec<String>,
+    env: Vec<String>,
     openai_url: Option<String>,
     model: Option<String>,
     api_key_env: Option<String>,
@@ -256,18 +328,39 @@ fn backend_from_flags(
         (Some(command), None) => Ok(BackendConfig::Acp {
             command,
             args,
-            env: Default::default(),
+            env: parse_env(&env)?,
         }),
-        (None, Some(base_url)) => Ok(BackendConfig::Openai {
-            base_url,
-            model: model.ok_or_else(|| anyhow!("--model is required with --openai-url"))?,
-            api_key: None,
-            api_key_env,
-        }),
+        (None, Some(base_url)) => {
+            if !env.is_empty() {
+                return Err(anyhow!(
+                    "--env is for ACP agents; use --api-key-env for HTTP"
+                ));
+            }
+            Ok(BackendConfig::Openai {
+                base_url,
+                model: model.ok_or_else(|| anyhow!("--model is required with --openai-url"))?,
+                api_key: None,
+                api_key_env,
+            })
+        }
         _ => Err(anyhow!(
             "pass either --command or --openai-url with --model"
         )),
     }
+}
+
+fn parse_env(pairs: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut env = BTreeMap::new();
+    for pair in pairs {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(anyhow!("--env must be KEY=VAL, got {pair}"));
+        };
+        if key.is_empty() {
+            return Err(anyhow!("--env key is empty in {pair}"));
+        }
+        env.insert(key.to_string(), value.to_string());
+    }
+    Ok(env)
 }
 
 fn optional_backend(
@@ -278,13 +371,22 @@ fn optional_backend(
     if command.is_none() && openai_url.is_none() {
         return Ok(None);
     }
-    backend_from_flags(command, Vec::new(), openai_url, model, None).map(Some)
+    backend_from_flags(command, Vec::new(), Vec::new(), openai_url, model, None).map(Some)
 }
 
-async fn send(base: &str, method: &str, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
+async fn send(
+    base: &str,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> anyhow::Result<Value> {
     let client = reqwest::Client::new();
     let url = format!("{base}{path}");
     let mut request = client.request(method.parse().context("http method")?, &url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
     if let Some(body) = body {
         request = request.json(&body);
     }
@@ -311,18 +413,53 @@ mod tests {
 
     #[test]
     fn flags_build_acp_and_openai_backends() {
-        let acp =
-            backend_from_flags(Some("claude-code-acp".into()), vec![], None, None, None).unwrap();
-        assert!(matches!(acp, BackendConfig::Acp { .. }));
+        let acp = backend_from_flags(
+            Some("claude-code-acp".into()),
+            vec![],
+            vec!["FOO=bar".into()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        match acp {
+            BackendConfig::Acp { env, .. } => {
+                assert_eq!(env.get("FOO").map(String::as_str), Some("bar"))
+            }
+            BackendConfig::Openai { .. } => panic!("expected acp"),
+        }
         let openai = backend_from_flags(
             None,
             vec![],
-            Some("http://127.0.0.1:11434/v1".into()),
-            Some("qwen".into()),
-            Some("OLLAMA_API_KEY".into()),
+            vec![],
+            Some("https://api.x.ai/v1".into()),
+            Some("grok-4-fast".into()),
+            Some("XAI_API_KEY".into()),
         )
         .unwrap();
-        assert!(matches!(openai, BackendConfig::Openai { .. }));
-        assert!(backend_from_flags(None, vec![], None, None, None).is_err());
+        match openai {
+            BackendConfig::Openai {
+                base_url,
+                model,
+                api_key_env,
+                api_key,
+            } => {
+                assert_eq!(base_url, "https://api.x.ai/v1");
+                assert_eq!(model, "grok-4-fast");
+                assert_eq!(api_key_env.as_deref(), Some("XAI_API_KEY"));
+                assert!(api_key.is_none());
+            }
+            BackendConfig::Acp { .. } => panic!("expected openai"),
+        }
+        assert!(backend_from_flags(None, vec![], vec![], None, None, None).is_err());
+        assert!(backend_from_flags(
+            Some("cmd".into()),
+            vec![],
+            vec!["not-a-pair".into()],
+            None,
+            None,
+            None,
+        )
+        .is_err());
     }
 }

@@ -44,7 +44,13 @@ pub async fn build_state(config: RuntimeConfig) -> Result<AppState, Error> {
         config.idle_shutdown_secs,
     );
     driver.spawn_reaper();
-    let team = Team::new(store, driver, config.max_concurrent_agents, bus);
+    let team = Team::with_cooldown(
+        store,
+        driver,
+        config.max_concurrent_agents,
+        bus,
+        config.fallback_cooldown,
+    );
     sync_declared(&team, &config).await?;
     Ok(AppState {
         inner: Arc::new(Inner { team, config }),
@@ -60,6 +66,7 @@ async fn sync_declared(
             &config.data_dir,
             &declared.name,
             declared.workspace.as_deref(),
+            config.allow_any_workspace,
         )?;
         std::fs::create_dir_all(&workspace).map_err(|e| Error::Message(e.to_string()))?;
         if let Some(mut existing) = team.store().get_agent(&declared.name).await? {
@@ -71,6 +78,7 @@ async fn sync_declared(
             existing.fallback = declared.fallback.clone();
             if !same_backend {
                 existing.active_slot = ActiveSlot::Primary;
+                existing.fallback_since = None;
             }
             existing.updated_at = now();
             team.store().update_agent(&existing).await?;
