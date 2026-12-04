@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pibot</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #12140f;
+      --panel: #1c1f16;
+      --line: #34382c;
+      --text: #e7ecdf;
+      --muted: #a3aa96;
+      --accent: #d6f25c;
+      --user: #243044;
+      --agent: #2a3320;
+      --peer: #3a2e1b;
+      --system: #3a2424;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 15px/1.45 ui-sans-serif, system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 1rem;
+      padding: 0.8rem 1rem;
+      border-bottom: 1px solid var(--line);
+    }
+    header h1 { font-size: 1.15rem; margin: 0; letter-spacing: 0.02em; }
+    header h1 span { color: var(--accent); }
+    #health { color: var(--muted); font-size: 0.85rem; }
+    main {
+      display: grid;
+      grid-template-columns: 220px 1fr 280px;
+      min-height: calc(100vh - 52px);
+    }
+    aside, section { border-right: 1px solid var(--line); padding: 0.8rem; }
+    section { border-right: 0; display: flex; flex-direction: column; min-width: 0; }
+    h2 { margin: 0 0 0.6rem; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    button.agent, button.send {
+      font: inherit;
+      color: inherit;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      text-align: left;
+    }
+    button.agent { display: block; width: 100%; margin: 0 0 0.4rem; padding: 0.5rem 0.6rem; cursor: pointer; }
+    button.agent.active { border-color: var(--accent); }
+    button.agent small, .empty, .task small, #activity div { color: var(--muted); }
+    #log { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 0.5rem; }
+    .msg { border-radius: 8px; padding: 0.45rem 0.6rem; }
+    .msg.user { background: var(--user); }
+    .msg.agent { background: var(--agent); }
+    .msg.peer { background: var(--peer); }
+    .msg.system { background: var(--system); }
+    .who { font-size: 0.75rem; color: var(--muted); margin-bottom: 0.2rem; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: inherit; }
+    form { display: flex; gap: 0.4rem; margin-top: 0.6rem; }
+    textarea {
+      flex: 1; min-height: 3.2rem; resize: vertical;
+      background: var(--panel); color: inherit; border: 1px solid var(--line);
+      border-radius: 8px; padding: 0.5rem; font: inherit;
+    }
+    button.send { padding: 0.5rem 0.8rem; cursor: pointer; background: var(--accent); color: #1a1c12; border: 0; font-weight: 650; }
+    button.send:disabled { opacity: 0.5; }
+    .task, #activity div { border-top: 1px solid var(--line); padding: 0.45rem 0; }
+    .status { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .status.done { color: var(--accent); }
+    .status.failed { color: #ff8d7a; }
+    .status.running { color: #9ecbff; }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+      aside { border-right: 0; border-bottom: 1px solid var(--line); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1><span>pi</span>bot</h1>
+    <div id="health">connecting…</div>
+  </header>
+  <main>
+    <aside>
+      <h2>Agents</h2>
+      <div id="agents"></div>
+    </aside>
+    <section>
+      <h2 id="chat-title">Chat</h2>
+      <div id="log"></div>
+      <form id="composer">
+        <textarea id="text" placeholder="Message the selected agent"></textarea>
+        <button class="send" id="send" type="submit">Send</button>
+      </form>
+    </section>
+    <aside>
+      <h2>Tasks</h2>
+      <div id="tasks"></div>
+      <h2 style="margin-top:1rem">Activity</h2>
+      <div id="activity"></div>
+    </aside>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let current = null;
+
+    async function getJson(url, options) {
+      const res = await fetch(url, options);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      return data;
+    }
+
+    async function refreshHealth() {
+      const health = await getJson("/api/health");
+      $("health").textContent = "v" + health.version + " · " + health.agents + " agents · limit " + health.max_concurrent_agents;
+    }
+
+    async function refreshAgents() {
+      const agents = await getJson("/api/agents");
+      const list = $("agents");
+      list.innerHTML = "";
+      if (!agents.length) {
+        list.innerHTML = '<p class="empty">No agents yet. Add one with <code>pibot agent add</code>.</p>';
+        return;
+      }
+      if (!current || !agents.some((agent) => agent.name === current)) current = agents[0].name;
+      for (const agent of agents) {
+        const button = document.createElement("button");
+        button.className = "agent" + (agent.name === current ? " active" : "");
+        const label = document.createElement("strong");
+        label.textContent = agent.name;
+        const meta = document.createElement("small");
+        const active = agent.active_slot === "fallback" && agent.fallback ? agent.fallback : agent.backend;
+        meta.textContent = active + (agent.active_slot === "fallback" ? " · fallback" : "");
+        button.append(label, document.createElement("br"), meta);
+        button.onclick = () => { current = agent.name; scheduleRefresh(); };
+        list.appendChild(button);
+      }
+    }
+
+    async function loadMessages() {
+      $("chat-title").textContent = current ? "Chat · " + current : "Chat";
+      const log = $("log");
+      log.innerHTML = "";
+      if (!current) return;
+      const messages = await getJson("/api/agents/" + encodeURIComponent(current) + "/messages?limit=200");
+      if (!messages.length) {
+        log.innerHTML = '<p class="empty">No messages yet.</p>';
+        return;
+      }
+      for (const message of messages) {
+        const row = document.createElement("div");
+        row.className = "msg " + message.role;
+        const who = document.createElement("div");
+        who.className = "who";
+        who.textContent = message.role + (message.peer_name ? " · " + message.peer_name : "");
+        const body = document.createElement("pre");
+        body.textContent = message.body;
+        row.append(who, body);
+        log.appendChild(row);
+      }
+      log.scrollTop = log.scrollHeight;
+    }
+
+    async function loadTasks() {
+      const tasks = await getJson("/api/tasks");
+      const box = $("tasks");
+      box.innerHTML = "";
+      if (!tasks.length) {
+        box.innerHTML = '<p class="empty">No tasks.</p>';
+        return;
+      }
+      for (const task of tasks) {
+        const row = document.createElement("div");
+        row.className = "task";
+        const title = document.createElement("div");
+        title.textContent = task.title;
+        const meta = document.createElement("small");
+        meta.innerHTML = '<span class="status ' + task.status + '">' + task.status + "</span> · " + task.assignee;
+        row.append(title, meta);
+        box.appendChild(row);
+      }
+    }
+
+    async function loadActivity() {
+      const events = await getJson("/api/logs?limit=12");
+      const box = $("activity");
+      box.innerHTML = "";
+      for (const event of events) {
+        const row = document.createElement("div");
+        row.textContent = event.kind + " — " + event.message;
+        box.appendChild(row);
+      }
+    }
+
+    $("composer").onsubmit = async (event) => {
+      event.preventDefault();
+      const text = $("text").value;
+      if (!current || !text.trim()) return;
+      $("send").disabled = true;
+      try {
+        await getJson("/api/agents/" + encodeURIComponent(current) + "/messages", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text })
+        });
+        $("text").value = "";
+        await scheduleRefresh();
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        $("send").disabled = false;
+      }
+    };
+
+    async function refreshAll() {
+      await refreshHealth();
+      await refreshAgents();
+      await loadMessages();
+      await loadTasks();
+      await loadActivity();
+    }
+
+    // Send and the event stream both reload the page. Run those reloads one
+    // at a time so two responses cannot append the same messages twice.
+    let refreshChain = Promise.resolve();
+    function scheduleRefresh() {
+      const next = refreshChain.then(refreshAll, refreshAll);
+      refreshChain = next.catch((err) => { $("health").textContent = err.message; });
+      return next;
+    }
+
+    const stream = new EventSource("/api/events");
+    stream.onmessage = () => { scheduleRefresh(); };
+    stream.onerror = () => {};
+    scheduleRefresh();
+  </script>
+</body>
+</html>

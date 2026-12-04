@@ -1,0 +1,20 @@
+[package]
+name = "pibot-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SQLite persistence for pibot (rusqlite, bundled)"
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+pibot-core.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

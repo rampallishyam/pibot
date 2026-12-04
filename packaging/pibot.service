@@ -1,0 +1,18 @@
+# User systemd unit. scripts/install.sh replaces @BIN@ with the installed path.
+# Install: systemctl --user enable --now pibot
+[Unit]
+Description=pibot agent team daemon
+Documentation=https://github.com/rampallishyam/pibot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=@BIN@ daemon
+Restart=on-failure
+RestartSec=2
+MemoryMax=512M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

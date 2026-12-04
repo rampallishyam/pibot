@@ -1,0 +1,20 @@
+[package]
+name = "pibot-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "ACP (Agent Client Protocol) v1 client over a stdio subprocess"
+publish = false
+
+[dependencies]
+pibot-core.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

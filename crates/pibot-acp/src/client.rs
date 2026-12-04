@@ -1,0 +1,590 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use pibot_core::sandbox_path;
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum AcpError {
+    #[error("{0}")]
+    RateLimit(String),
+    #[error("{0}")]
+    Failed(String),
+    #[error("{0}")]
+    Cancelled(String),
+    #[error("agent process exited: {0}")]
+    Process(String),
+}
+
+impl AcpError {
+    pub fn is_process(&self) -> bool {
+        matches!(self, Self::Process(_))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SpawnSpec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    pub auto_approve: bool,
+}
+
+enum RpcMessage {
+    Ok(Value),
+    Err(Value),
+    ProcessExit,
+}
+
+struct Inner {
+    stdin: Mutex<Option<ChildStdin>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<RpcMessage>>>,
+    next_id: AtomicU64,
+    chunks: Mutex<String>,
+    session_id: Mutex<String>,
+    workspace: PathBuf,
+    auto_approve: bool,
+    prompted: AtomicBool,
+}
+
+pub struct AcpClient {
+    inner: Arc<Inner>,
+    child: Mutex<Option<Child>>,
+    reader: Mutex<Option<JoinHandle<()>>>,
+    stderr_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AcpClient {
+    pub async fn spawn(spec: SpawnSpec) -> Result<Arc<Self>, AcpError> {
+        std::fs::create_dir_all(&spec.cwd).map_err(|e| AcpError::Failed(e.to_string()))?;
+        let mut command = Command::new(&spec.command);
+        command
+            .args(&spec.args)
+            .current_dir(&spec.cwd)
+            .envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command
+            .spawn()
+            .map_err(|e| AcpError::Process(format!("failed to spawn {}: {e}", spec.command)))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AcpError::Process("agent stdin missing".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AcpError::Process("agent stdout missing".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| AcpError::Process("agent stderr missing".into()))?;
+
+        let inner = Arc::new(Inner {
+            stdin: Mutex::new(Some(stdin)),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            chunks: Mutex::new(String::new()),
+            session_id: Mutex::new(String::new()),
+            workspace: spec.cwd.clone(),
+            auto_approve: spec.auto_approve,
+            prompted: AtomicBool::new(false),
+        });
+        let reader_inner = Arc::clone(&inner);
+        let reader = tokio::spawn(async move { read_loop(reader_inner, stdout).await });
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::debug!(target: "pibot_acp::stderr", "{line}");
+            }
+        });
+        let client = Arc::new(Self {
+            inner,
+            child: Mutex::new(Some(child)),
+            reader: Mutex::new(Some(reader)),
+            stderr_task: Mutex::new(Some(stderr_task)),
+        });
+        if let Err(err) = client.initialize().await {
+            client.shutdown().await;
+            return Err(err);
+        }
+        if let Err(err) = client.open_session().await {
+            client.shutdown().await;
+            return Err(err);
+        }
+        Ok(client)
+    }
+
+    pub fn is_fresh(&self) -> bool {
+        !self.inner.prompted.load(Ordering::SeqCst)
+    }
+
+    pub async fn prompt(&self, text: &str) -> Result<String, AcpError> {
+        let session_id = self.inner.session_id.lock().await.clone();
+        if session_id.is_empty() {
+            return Err(AcpError::Failed("session is not open".into()));
+        }
+        {
+            self.inner.chunks.lock().await.clear();
+        }
+        let result = self
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": text}],
+                }),
+                PROMPT_TIMEOUT,
+            )
+            .await?;
+        let stop = result
+            .get("stopReason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("end_turn");
+        let text = self.inner.chunks.lock().await.clone();
+        if stop == "cancelled" {
+            return Err(AcpError::Cancelled(if text.is_empty() {
+                "prompt cancelled".into()
+            } else {
+                text
+            }));
+        }
+        self.inner.prompted.store(true, Ordering::SeqCst);
+        if stop == "refusal" && text.is_empty() {
+            return Ok("(agent refusal)".into());
+        }
+        Ok(text)
+    }
+
+    pub async fn cancel(&self) -> Result<(), AcpError> {
+        let session_id = self.inner.session_id.lock().await.clone();
+        if session_id.is_empty() {
+            return Ok(());
+        }
+        self.write_value(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": session_id}
+        }))
+        .await
+    }
+
+    pub async fn shutdown(&self) {
+        {
+            let mut stdin = self.inner.stdin.lock().await;
+            stdin.take();
+        }
+        if let Some(child) = self.child.lock().await.as_mut() {
+            if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+                let _ = child.start_kill();
+                let _ = timeout(Duration::from_secs(1), child.wait()).await;
+            }
+        }
+        if let Some(reader) = self.reader.lock().await.take() {
+            reader.abort();
+        }
+        if let Some(task) = self.stderr_task.lock().await.take() {
+            task.abort();
+        }
+    }
+
+    async fn initialize(&self) -> Result<(), AcpError> {
+        let result = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": true, "writeTextFile": true},
+                        "terminal": false
+                    },
+                    "clientInfo": {"name": "pibot", "version": env!("CARGO_PKG_VERSION")}
+                }),
+                INIT_TIMEOUT,
+            )
+            .await?;
+        let version = result.get("protocolVersion").and_then(|v| v.as_i64());
+        if version != Some(1) {
+            return Err(AcpError::Failed(format!(
+                "unsupported ACP protocol version: {version:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn open_session(&self) -> Result<(), AcpError> {
+        let cwd = self.inner.workspace.display().to_string();
+        let result = self
+            .request(
+                "session/new",
+                json!({
+                    "cwd": cwd,
+                    "mcpServers": [],
+                }),
+                INIT_TIMEOUT,
+            )
+            .await?;
+        let session_id = result
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AcpError::Failed("session/new returned no sessionId".into()))?
+            .to_string();
+        *self.inner.session_id.lock().await = session_id;
+        Ok(())
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value, AcpError> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.inner.pending.lock().await.insert(id, tx);
+        if let Err(err) = self
+            .write_value(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await
+        {
+            self.inner.pending.lock().await.remove(&id);
+            return Err(err);
+        }
+        match timeout(limit, rx).await {
+            Ok(Ok(RpcMessage::Ok(value))) => Ok(value),
+            Ok(Ok(RpcMessage::Err(err))) => Err(error_from_value(&err)),
+            Ok(Ok(RpcMessage::ProcessExit)) | Ok(Err(_)) => Err(AcpError::Process(format!(
+                "{method} failed: process exited"
+            ))),
+            Err(_) => {
+                self.inner.pending.lock().await.remove(&id);
+                Err(AcpError::Failed(format!("{method} timed out")))
+            }
+        }
+    }
+
+    async fn write_value(&self, value: &Value) -> Result<(), AcpError> {
+        let mut line =
+            serde_json::to_vec(value).map_err(|e| AcpError::Failed(format!("encode: {e}")))?;
+        line.push(b'\n');
+        let mut stdin = self.inner.stdin.lock().await;
+        let Some(stdin) = stdin.as_mut() else {
+            return Err(AcpError::Process("stdin is closed".into()));
+        };
+        stdin
+            .write_all(&line)
+            .await
+            .map_err(|e| AcpError::Process(format!("write stdin: {e}")))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| AcpError::Process(format!("flush stdin: {e}")))?;
+        Ok(())
+    }
+}
+
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        if let Ok(mut reader) = self.reader.try_lock() {
+            if let Some(reader) = reader.take() {
+                reader.abort();
+            }
+        }
+        if let Ok(mut task) = self.stderr_task.try_lock() {
+            if let Some(task) = task.take() {
+                task.abort();
+            }
+        }
+        if let Ok(mut child) = self.child.try_lock() {
+            if let Some(child) = child.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
+    }
+}
+
+async fn read_loop(inner: Arc<Inner>, stdout: tokio::process::ChildStdout) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let line = match read_line(&mut reader).await {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) => break,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(error = %err, "ignoring non-JSON ACP stdout");
+                continue;
+            }
+        };
+        if value.get("method").is_some() {
+            if value.get("id").is_some() {
+                let response = dispatch_request(&inner, &value).await;
+                if inner_write(&inner, &response).await.is_err() {
+                    break;
+                }
+            } else {
+                handle_notification(&inner, &value).await;
+            }
+        } else if let Some(id) = value.get("id").and_then(|id| id.as_u64()) {
+            let message = if let Some(err) = value.get("error") {
+                RpcMessage::Err(err.clone())
+            } else {
+                RpcMessage::Ok(value.get("result").cloned().unwrap_or(Value::Null))
+            };
+            if let Some(tx) = inner.pending.lock().await.remove(&id) {
+                let _ = tx.send(message);
+            }
+        }
+    }
+    let pending = inner.pending.lock().await.drain().collect::<Vec<_>>();
+    for (_, tx) in pending {
+        let _ = tx.send(RpcMessage::ProcessExit);
+    }
+}
+
+async fn inner_write(inner: &Inner, value: &Value) -> Result<(), AcpError> {
+    let mut line = serde_json::to_vec(value).map_err(|e| AcpError::Failed(e.to_string()))?;
+    line.push(b'\n');
+    let mut stdin = inner.stdin.lock().await;
+    let Some(stdin) = stdin.as_mut() else {
+        return Err(AcpError::Process("stdin is closed".into()));
+    };
+    stdin
+        .write_all(&line)
+        .await
+        .map_err(|e| AcpError::Process(e.to_string()))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| AcpError::Process(e.to_string()))?;
+    Ok(())
+}
+
+async fn dispatch_request(inner: &Inner, value: &Value) -> Value {
+    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = value.get("params").cloned().unwrap_or(Value::Null);
+    match handle_agent_request(inner, method, &params).await {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": code, "message": message}
+        }),
+    }
+}
+
+async fn handle_agent_request(
+    inner: &Inner,
+    method: &str,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
+    match method {
+        "fs/read_text_file" => {
+            let path = params
+                .get("path")
+                .and_then(|p| p.as_str())
+                .ok_or((-32602, "path is required".to_string()))?;
+            let full = sandbox_path(&inner.workspace, path).map_err(|e| (-32000, e.to_string()))?;
+            let bytes = tokio::fs::read(&full)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            if bytes.len() > MAX_FILE_BYTES {
+                return Err((-32000, "file is too large".into()));
+            }
+            let content = String::from_utf8(bytes)
+                .map_err(|_| (-32000, "file is not UTF-8 text".to_string()))?;
+            Ok(json!({"content": content}))
+        }
+        "fs/write_text_file" => {
+            let path = params
+                .get("path")
+                .and_then(|p| p.as_str())
+                .ok_or((-32602, "path is required".to_string()))?;
+            let content = params
+                .get("content")
+                .and_then(|c| c.as_str())
+                .ok_or((-32602, "content is required".to_string()))?;
+            if content.len() > MAX_FILE_BYTES {
+                return Err((-32000, "content is too large".into()));
+            }
+            let full = sandbox_path(&inner.workspace, path).map_err(|e| (-32000, e.to_string()))?;
+            if let Some(parent) = full.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| (-32000, e.to_string()))?;
+            }
+            tokio::fs::write(&full, content)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(json!({}))
+        }
+        "session/request_permission" => Ok(permission_outcome(inner.auto_approve, params)),
+        _ => Err((-32601, format!("method not found: {method}"))),
+    }
+}
+
+fn permission_outcome(auto_approve: bool, params: &Value) -> Value {
+    if !auto_approve {
+        return json!({"outcome": {"outcome": "cancelled"}});
+    }
+    let chosen = params
+        .get("options")
+        .and_then(|v| v.as_array())
+        .and_then(|options| {
+            options
+                .iter()
+                .find(|option| {
+                    option
+                        .get("kind")
+                        .and_then(|k| k.as_str())
+                        .unwrap_or("")
+                        .starts_with("allow")
+                })
+                .or_else(|| options.first())
+                .and_then(|option| option.get("optionId").and_then(|id| id.as_str()))
+                .map(str::to_string)
+        });
+    match chosen {
+        Some(option_id) => json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
+        None => json!({"outcome": {"outcome": "cancelled"}}),
+    }
+}
+
+async fn handle_notification(inner: &Inner, value: &Value) {
+    if value.get("method").and_then(|m| m.as_str()) != Some("session/update") {
+        return;
+    }
+    if let Some(piece) = extract_chunk(value.get("params").unwrap_or(&Value::Null)) {
+        inner.chunks.lock().await.push_str(&piece);
+    }
+}
+
+fn extract_chunk(params: &Value) -> Option<String> {
+    let update = params.get("update")?;
+    let kind = update.get("sessionUpdate").and_then(|v| v.as_str())?;
+    match kind {
+        "agent_message_chunk" | "user_message_chunk" => content_text(update.get("content")?),
+        "tool_call" => {
+            let title = update
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or("tool");
+            Some(format!("[tool {title}]\n"))
+        }
+        _ => None,
+    }
+}
+
+fn content_text(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return Some(text.to_string());
+    }
+    content
+        .get("text")
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
+}
+
+pub fn classify_agent_error(code: i64, message: &str) -> AcpError {
+    let lower = message.to_ascii_lowercase();
+    if code == -32001
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+    {
+        AcpError::RateLimit(message.to_string())
+    } else {
+        AcpError::Failed(message.to_string())
+    }
+}
+
+fn error_from_value(err: &Value) -> AcpError {
+    let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+    let message = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("agent error");
+    classify_agent_error(code, message)
+}
+
+async fn read_line<R>(reader: &mut R) -> std::io::Result<Option<String>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let n = reader.read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_rate_limits() {
+        assert!(matches!(
+            classify_agent_error(-32001, "slow down"),
+            AcpError::RateLimit(_)
+        ));
+        assert!(matches!(
+            classify_agent_error(-32603, "Rate Limit exceeded"),
+            AcpError::RateLimit(_)
+        ));
+        assert!(matches!(
+            classify_agent_error(-32603, "disk full"),
+            AcpError::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn auto_approve_picks_allow() {
+        let params = json!({
+            "options": [
+                {"optionId": "reject", "kind": "reject_once"},
+                {"optionId": "allow", "kind": "allow_once"}
+            ]
+        });
+        let outcome = permission_outcome(true, &params);
+        assert_eq!(outcome["outcome"]["optionId"], "allow");
+        assert_eq!(
+            permission_outcome(false, &params)["outcome"]["outcome"],
+            "cancelled"
+        );
+    }
+}

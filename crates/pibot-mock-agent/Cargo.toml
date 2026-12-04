@@ -1,0 +1,30 @@
+[package]
+name = "pibot-mock-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "In-repo ACP fixture binary so tests and CI never need real model API keys"
+publish = false
+autobins = false
+
+[[bin]]
+name = "mock-acp-agent"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+futures.workspace = true
+pibot-daemon.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+
+[lints]
+workspace = true
