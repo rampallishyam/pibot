@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
+
 ### Breaking
 
-Existing setups must be updated:
+If you ran a pre-release build from main, update:
 
 - **The API token is now required.** Every route needs it, including `/api/health`, which returns 401 without it. Health checks, scripts and `curl` calls, monitoring, and bookmarked UI URLs must send `Authorization: Bearer <token>` or add `?access_token=<token>`.
 - **The CLI reads the token from `<data-dir>/api-token`.** If the daemon runs with `--data-dir`, set `PIBOT_DATA_DIR` or `data_dir` in the CLI's config to the same directory (or set `PIBOT_TOKEN`).
@@ -32,15 +34,10 @@ Existing setups must be updated:
 
 ### Added
 
-- Tagged builds publish a GitHub Release with `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` binaries and SHA-256 checksums.
-- `install.sh` downloads the latest release, checks the checksum, and installs to `/usr/local/bin` or `~/.local/bin`.
-- `SECURITY.md` describes private vulnerability reports and the local-API threat model.
-
-## [0.1.0] - 2026-12-04
-
-### Added
-
 - Headless daemon for a team of agents: ACP stdio CLIs and OpenAI-compatible HTTP backends, with fallback, a concurrency cap, and idle subprocess shutdown.
 - SQLite store, CLI, embedded web UI, server-sent events, and a websocket.
 - User systemd unit and a from-source install script.
 - In-repo `mock-acp-agent` so tests do not need a model API key.
+- Tagged builds publish a GitHub Release with `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` binaries and SHA-256 checksums.
+- `install.sh` downloads the latest release, checks the checksum, and installs to `/usr/local/bin` or `~/.local/bin`.
+- `SECURITY.md` describes private vulnerability reports and the local-API threat model.
