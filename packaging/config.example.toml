@@ -4,8 +4,17 @@ bind = "127.0.0.1:7420"
 # data_dir = "/home/pi/.local/share/pibot"
 max_concurrent_agents = 2
 worker_threads = 2
-# Headless Pis cannot show a permission dialog. Set false to cancel tool asks.
-auto_approve_permissions = true
+# API authentication is on unless this is set. The first start writes a random
+# token to the data directory as api-token (mode 0600) when `token` and
+# PIBOT_TOKEN are both unset. `--insecure` is the same opt-out.
+# insecure = true
+# token = "replace-me"
+
+# false: pibot switches each ACP session to the agent's ask-first mode (when it
+# advertises one) and cancels every permission request. Agents without such a
+# mode, or that ignore requests, may still run tools unprompted. pibot does not
+# confine an agent's own tools to its workspace. true approves every request.
+auto_approve_permissions = false
 # Stop idle ACP subprocesses so a quiet Pi does not keep every CLI resident.
 # 0 keeps processes warm until the daemon exits.
 idle_shutdown_secs = 120

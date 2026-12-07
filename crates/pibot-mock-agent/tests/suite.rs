@@ -75,6 +75,8 @@ fn acp(env: &[(&str, &str)]) -> Value {
 async fn boot(dir: &std::path::Path, max_concurrent: usize) -> String {
     let mut config = RuntimeConfig::ephemeral(dir.to_path_buf());
     config.max_concurrent_agents = max_concurrent;
+    // Functional tests opt out of the default token. Auth tests leave this false.
+    config.insecure = true;
     boot_config(config).await
 }
 
@@ -344,6 +346,66 @@ async fn filesystem_permission_and_sandbox() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn reply_text(base: &str, agent: &str, text: &str) -> String {
+    let (status, reply) = request(
+        "POST",
+        &format!("{base}/api/agents/{agent}/messages"),
+        Some(json!({"text": text})),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    reply["reply"].as_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_permissions_switch_agent_to_ask_first_mode() {
+    let dir = temp_dir("modes-ask");
+    let mut config = RuntimeConfig::ephemeral(dir.to_path_buf());
+    config.auto_approve_permissions = false;
+    config.insecure = true;
+    let base = boot_config(config).await;
+    let env = [("PIBOT_MOCK_MODES", "1"), ("PIBOT_MOCK_PERMISSION", "1")];
+    add_agent(&base, "coder", "files", acp(&env), None).await;
+
+    let text = reply_text(&base, "coder", "MODE").await;
+    assert!(text.contains("mode:default"), "{text}");
+    // In mode `default` the agent asks first, and pibot cancels the request.
+    let text = reply_text(&base, "coder", "WRITE out.txt hi").await;
+    assert!(text.contains("permission:none"), "{text}");
+
+    // Agents without modes are unchanged: no mode, request still cancelled.
+    add_agent(
+        &base,
+        "plain",
+        "files",
+        acp(&[("PIBOT_MOCK_PERMISSION", "1")]),
+        None,
+    )
+    .await;
+    let text = reply_text(&base, "plain", "MODE").await;
+    assert!(text.contains("permission:none"), "{text}");
+    assert!(text.contains("mode:none"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_approve_leaves_agent_mode_alone() {
+    let dir = temp_dir("modes-auto");
+    let base = boot(&dir, 2).await;
+    let env = [("PIBOT_MOCK_MODES", "1"), ("PIBOT_MOCK_PERMISSION", "1")];
+    add_agent(&base, "coder", "files", acp(&env), None).await;
+
+    let text = reply_text(&base, "coder", "MODE").await;
+    assert!(text.contains("mode:auto"), "{text}");
+    // Mode `auto` never asks, so no permission prefix at all.
+    let text = reply_text(&base, "coder", "WRITE out.txt hi").await;
+    assert!(!text.contains("permission:"), "{text}");
+    assert!(text.contains("wrote:out.txt"), "{text}");
+
+    add_agent(&base, "plain", "echo", acp(&[]), None).await;
+    let text = reply_text(&base, "plain", "MODE").await;
+    assert!(text.contains("mode:none"), "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn openai_backend_and_rate_limit_fallback() {
     let dir = temp_dir("openai");
@@ -482,10 +544,26 @@ async fn token_and_host_guard_block_unauthenticated_and_rebind() {
     let dir = temp_dir("auth");
     let mut config = RuntimeConfig::ephemeral(dir.to_path_buf());
     config.token = Some("s3cret".into());
+    config.insecure = false;
     config.allowed_hosts = vec!["pi.local".into()];
     let base = boot_config(config).await;
     let (status, _) = request("GET", &format!("{base}/api/health"), None).await;
     assert_eq!(status, 401);
+    let (status, _) = request("GET", &format!("{base}/"), None).await;
+    assert_eq!(status, 401);
+    let (status, _) = request("GET", &format!("{base}/api/events"), None).await;
+    assert_eq!(status, 401);
+    let (status, _) = request("GET", &format!("{base}/favicon.ico"), None).await;
+    assert_eq!(status, 401);
+    let ws_url = base.replacen("http", "ws", 1) + "/ws";
+    let ws_error = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect_err("websocket without a token");
+    let ws_error = ws_error.to_string();
+    assert!(
+        ws_error.contains("401") || ws_error.to_ascii_lowercase().contains("unauthorized"),
+        "{ws_error}"
+    );
     let (status, health) = request_as(
         "GET",
         &format!("{base}/api/health"),
@@ -505,8 +583,62 @@ async fn token_and_host_guard_block_unauthenticated_and_rebind() {
     )
     .await;
     assert_eq!(status, 421, "{denied}");
-    let page = reqwest::get(format!("{base}/")).await.unwrap();
+    let page = reqwest::get(format!("{base}/?access_token=s3cret"))
+        .await
+        .unwrap();
     assert!(page.status().is_success());
+    let cookie = page
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cookie.contains("pibot_token=s3cret"));
+    assert!(cookie.to_ascii_lowercase().contains("httponly"));
+    let authed = reqwest::Client::new()
+        .get(format!("{base}/api/events?access_token=s3cret"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), 200);
+    assert!(authed
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    let via_cookie = reqwest::Client::new()
+        .get(format!("{base}/api/health"))
+        .header("cookie", "pibot_token=s3cret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(via_cookie.status(), 200);
+    let ws_ok = base.replacen("http", "ws", 1) + "/ws?access_token=s3cret";
+    tokio_tungstenite::connect_async(&ws_ok)
+        .await
+        .expect("websocket with access_token");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn insecure_opt_out_skips_the_token_and_keeps_the_host_check() {
+    let dir = temp_dir("insecure");
+    let mut config = RuntimeConfig::ephemeral(dir.to_path_buf());
+    config.insecure = true;
+    config.token = None;
+    let base = boot_config(config).await;
+    let (status, health) = request("GET", &format!("{base}/api/health"), None).await;
+    assert_eq!(status, 200, "{health}");
+    let (status, denied) = request_as(
+        "GET",
+        &format!("{base}/api/health"),
+        None,
+        None,
+        Some("evil.example"),
+    )
+    .await;
+    assert_eq!(status, 421, "{denied}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

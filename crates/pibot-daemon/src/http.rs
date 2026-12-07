@@ -40,6 +40,8 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+const TOKEN_COOKIE: &str = "pibot_token";
+
 async fn authenticate(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -57,49 +59,91 @@ async fn authenticate(
         )
             .into_response();
     }
-    let path = request.uri().path();
-    let public_page = path == "/" || path == "/favicon.ico";
-    if !public_page
-        && !request_is_authorized(
-            state.config().token.as_deref(),
-            request.headers(),
-            request.uri().query(),
-        )
-    {
+    let query_token = query_access_token(request.uri().query());
+    let token = state.config().token.as_deref();
+    if !request_is_authorized(
+        state.config().insecure,
+        token,
+        request.headers(),
+        query_token.as_deref(),
+    ) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "unauthorized"})),
         )
             .into_response();
     }
-    next.run(request).await
+    let set_cookie = token.is_some_and(|expected| {
+        query_token
+            .as_deref()
+            .is_some_and(|presented| tokens_match(presented, expected))
+    });
+    let mut response = next.run(request).await;
+    if set_cookie {
+        if let Some(token) = token {
+            let cookie = format!(
+                "{TOKEN_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"
+            );
+            if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::SET_COOKIE, value);
+            }
+        }
+    }
+    response
 }
 
-fn request_is_authorized(token: Option<&str>, headers: &HeaderMap, query: Option<&str>) -> bool {
-    let Some(token) = token else {
+fn request_is_authorized(
+    insecure: bool,
+    token: Option<&str>,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> bool {
+    if insecure {
         return true;
+    }
+    let Some(token) = token.filter(|value| !value.is_empty()) else {
+        return false;
     };
-    if let Some(header) = headers
+    bearer_matches(token, headers)
+        || cookie_matches(token, headers)
+        || query_token.is_some_and(|presented| tokens_match(presented, token))
+}
+
+fn bearer_matches(token: &str, headers: &HeaderMap) -> bool {
+    headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-    {
-        if let Some(presented) = header.strip_prefix("Bearer ") {
-            if tokens_match(presented, token) {
-                return true;
-            }
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .is_some_and(|presented| tokens_match(presented, token))
+}
+
+fn cookie_matches(token: &str, headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(';').any(|part| {
+        part.trim()
+            .strip_prefix(&format!("{TOKEN_COOKIE}="))
+            .is_some_and(|presented| tokens_match(&percent_decode(presented), token))
+    })
+}
+
+fn query_access_token(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "access_token" {
+            return Some(percent_decode(value));
         }
     }
-    if let Some(query) = query {
-        for pair in query.split('&') {
-            let Some((key, value)) = pair.split_once('=') else {
-                continue;
-            };
-            if key == "access_token" && tokens_match(&percent_decode(value), token) {
-                return true;
-            }
-        }
-    }
-    false
+    None
 }
 
 fn tokens_match(presented: &str, expected: &str) -> bool {

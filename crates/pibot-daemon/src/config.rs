@@ -15,9 +15,6 @@ fn default_conc() -> usize {
 fn default_workers() -> usize {
     2
 }
-fn default_true() -> bool {
-    true
-}
 fn default_idle() -> u64 {
     120
 }
@@ -46,13 +43,20 @@ pub struct Config {
     pub max_concurrent_agents: usize,
     #[serde(default = "default_workers")]
     pub worker_threads: usize,
-    #[serde(default = "default_true")]
+    /// When false (the default), ACP permission requests are cancelled.
+    /// True answers them with the first allow option, with nobody in the loop.
+    #[serde(default)]
     pub auto_approve_permissions: bool,
     #[serde(default = "default_idle")]
     pub idle_shutdown_secs: u64,
     /// Bearer token. `PIBOT_TOKEN` overrides this when it is non-empty.
+    /// When both are unset, the daemon loads or creates `<data_dir>/api-token`.
     #[serde(default)]
     pub token: Option<String>,
+    /// Disable API authentication. Anyone who can reach `bind` can register an
+    /// agent and run a command. The CLI flag `--insecure` sets the same opt-out.
+    #[serde(default)]
+    pub insecure: bool,
     /// Extra Host header names allowed besides localhost and loopback.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
@@ -73,9 +77,10 @@ impl Default for Config {
             data_dir: None,
             max_concurrent_agents: default_conc(),
             worker_threads: default_workers(),
-            auto_approve_permissions: true,
+            auto_approve_permissions: false,
             idle_shutdown_secs: default_idle(),
             token: None,
+            insecure: false,
             allowed_hosts: Vec::new(),
             fallback_cooldown_secs: default_cooldown(),
             allow_any_workspace: false,
@@ -102,11 +107,8 @@ pub struct RuntimeConfig {
 
 impl RuntimeConfig {
     pub fn from_config(config: Config) -> Self {
-        let data_dir = config
-            .data_dir
-            .clone()
-            .or_else(|| std::env::var_os("PIBOT_DATA_DIR").map(PathBuf::from))
-            .unwrap_or_else(default_data_dir);
+        let data_dir = resolve_data_dir(&config);
+        let token = resolve_token(config.token.as_deref());
         Self {
             bind: config.bind,
             data_dir,
@@ -114,17 +116,18 @@ impl RuntimeConfig {
             worker_threads: config.worker_threads.max(1),
             auto_approve_permissions: config.auto_approve_permissions,
             idle_shutdown_secs: config.idle_shutdown_secs,
-            token: resolve_token(config.token.as_deref()),
+            token,
             allowed_hosts: config.allowed_hosts,
-            insecure: false,
+            insecure: config.insecure,
             fallback_cooldown: Duration::from_secs(config.fallback_cooldown_secs),
             allow_any_workspace: config.allow_any_workspace,
             agents: config.agents,
         }
     }
 
+    /// `--insecure` opts out of authentication. It does not clear a config opt-out.
     pub fn insecure(mut self, insecure: bool) -> Self {
-        self.insecure = insecure;
+        self.insecure |= insecure;
         self
     }
 
@@ -138,6 +141,8 @@ impl RuntimeConfig {
             idle_shutdown_secs: 120,
             token: None,
             allowed_hosts: Vec::new(),
+            // Callers that serve this config without `run` must set a token or
+            // opt out. Production `run` never uses this constructor.
             insecure: false,
             fallback_cooldown: Duration::from_secs(600),
             allow_any_workspace: false,
@@ -149,13 +154,117 @@ impl RuntimeConfig {
 /// `PIBOT_TOKEN` wins over the config file so the secret can stay out of toml.
 pub fn resolve_token(config_token: Option<&str>) -> Option<String> {
     if let Ok(value) = std::env::var("PIBOT_TOKEN") {
+        let value = value.trim();
         if !value.is_empty() {
-            return Some(value);
+            return Some(value.to_string());
         }
     }
     config_token
+        .map(str::trim)
         .filter(|token| !token.is_empty())
         .map(str::to_string)
+}
+
+pub fn resolve_data_dir(config: &Config) -> PathBuf {
+    config
+        .data_dir
+        .clone()
+        .or_else(|| std::env::var_os("PIBOT_DATA_DIR").map(PathBuf::from))
+        .unwrap_or_else(default_data_dir)
+}
+
+pub fn api_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("api-token")
+}
+
+/// Token the CLI should send. Environment and config win; otherwise the file
+/// the daemon writes on first start.
+pub fn client_api_token(config: &Config) -> Result<Option<String>, Error> {
+    if let Some(token) = resolve_token(config.token.as_deref()) {
+        return Ok(Some(token));
+    }
+    read_api_token(&resolve_data_dir(config))
+}
+
+pub fn read_api_token(data_dir: &Path) -> Result<Option<String>, Error> {
+    let path = api_token_path(data_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path)
+        .map_err(|err| Error::Message(format!("read {}: {err}", path.display())))?;
+    let token = text.trim();
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return Err(Error::Message(format!(
+            "API token in {} is empty or invalid",
+            path.display()
+        )));
+    }
+    restrict_mode(&path, 0o600)?;
+    Ok(Some(token.to_string()))
+}
+
+/// Load `<data_dir>/api-token`, or create it mode `0600` on first start.
+pub fn load_or_create_api_token(data_dir: &Path) -> Result<String, Error> {
+    if let Some(token) = read_api_token(data_dir)? {
+        return Ok(token);
+    }
+    let token = generate_api_token()?;
+    write_api_token(data_dir, &token)?;
+    Ok(token)
+}
+
+fn generate_api_token() -> Result<String, Error> {
+    let mut bytes = [0u8; 32];
+    let mut file = fs::File::open("/dev/urandom")
+        .map_err(|err| Error::Message(format!("open /dev/urandom: {err}")))?;
+    std::io::Read::read_exact(&mut file, &mut bytes)
+        .map_err(|err| Error::Message(format!("read /dev/urandom: {err}")))?;
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(token, "{byte:02x}");
+    }
+    Ok(token)
+}
+
+fn write_api_token(data_dir: &Path, token: &str) -> Result<(), Error> {
+    fs::create_dir_all(data_dir)
+        .map_err(|err| Error::Message(format!("create {}: {err}", data_dir.display())))?;
+    restrict_mode(data_dir, 0o700)?;
+    let path = api_token_path(data_dir);
+    let tmp = data_dir.join(".api-token.tmp");
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|err| Error::Message(format!("write {}: {err}", tmp.display())))?;
+        use std::io::Write;
+        writeln!(file, "{token}")
+            .map_err(|err| Error::Message(format!("write {}: {err}", tmp.display())))?;
+    }
+    restrict_mode(&tmp, 0o600)?;
+    fs::rename(&tmp, &path)
+        .map_err(|err| Error::Message(format!("rename {}: {err}", path.display())))?;
+    restrict_mode(&path, 0o600)?;
+    Ok(())
+}
+
+fn restrict_mode(path: &Path, mode: u32) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|err| Error::Message(format!("chmod {}: {err}", path.display())))?;
+    }
+    let _ = (path, mode);
+    Ok(())
 }
 
 pub fn is_loopback_bind(bind: &str) -> bool {
@@ -164,16 +273,13 @@ pub fn is_loopback_bind(bind: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn ensure_bind_is_authenticated(
-    bind: &str,
-    token: Option<&str>,
-    insecure: bool,
-) -> Result<(), Error> {
-    if is_loopback_bind(bind) || token.is_some() || insecure {
+/// Authentication is required on every bind address unless `insecure` is set.
+pub fn ensure_api_is_authenticated(token: Option<&str>, insecure: bool) -> Result<(), Error> {
+    if insecure || token.is_some_and(|value| !value.trim().is_empty()) {
         Ok(())
     } else {
         Err(Error::Message(
-            "refusing to listen on a non-loopback address without a bearer token. Set `token` or PIBOT_TOKEN, or pass --insecure.".into(),
+            "refusing to start without an API token. pibot writes one to the data directory on first start, or set `token` / PIBOT_TOKEN. Pass --insecure to disable authentication.".into(),
         ))
     }
 }
@@ -348,7 +454,8 @@ mod tests {
         let config: Config = toml::from_str(text).unwrap();
         assert_eq!(config.max_concurrent_agents, 2);
         assert_eq!(config.idle_shutdown_secs, 120);
-        assert!(config.auto_approve_permissions);
+        assert!(!config.auto_approve_permissions);
+        assert!(!config.insecure);
         assert_eq!(config.agents.len(), 2);
         assert_eq!(config.agents[0].name, "coder");
         assert!(config.agents[0].fallback.is_some());
@@ -356,15 +463,46 @@ mod tests {
     }
 
     #[test]
-    fn non_loopback_bind_requires_a_token() {
+    fn authentication_does_not_depend_on_the_bind_address() {
         assert!(is_loopback_bind("127.0.0.1:7420"));
         assert!(is_loopback_bind("[::1]:7420"));
         assert!(!is_loopback_bind("0.0.0.0:7420"));
         assert!(!is_loopback_bind("192.168.1.20:7420"));
-        assert!(ensure_bind_is_authenticated("127.0.0.1:7420", None, false).is_ok());
-        assert!(ensure_bind_is_authenticated("0.0.0.0:7420", None, false).is_err());
-        assert!(ensure_bind_is_authenticated("0.0.0.0:7420", Some("secret"), false).is_ok());
-        assert!(ensure_bind_is_authenticated("0.0.0.0:7420", None, true).is_ok());
+        assert!(ensure_api_is_authenticated(None, false).is_err());
+        assert!(ensure_api_is_authenticated(Some("  "), false).is_err());
+        assert!(ensure_api_is_authenticated(Some("secret"), false).is_ok());
+        assert!(ensure_api_is_authenticated(None, true).is_ok());
+        assert!(!Config::default().auto_approve_permissions);
+        assert!(!Config::default().insecure);
+    }
+
+    #[test]
+    fn api_token_file_is_private_and_stable() {
+        let dir = std::env::temp_dir().join(format!(
+            "pibot-token-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let first = load_or_create_api_token(&dir).unwrap();
+        assert_eq!(first.len(), 64);
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_eq!(load_or_create_api_token(&dir).unwrap(), first);
+        assert_eq!(
+            read_api_token(&dir).unwrap().as_deref(),
+            Some(first.as_str())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&api_token_path(&dir)), 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -407,10 +545,18 @@ mod tests {
         assert!(unit.contains("# Environment=PATH="));
         assert!(unit.contains("ExecStart=@BIN@ daemon"));
         assert!(unit.contains("@BIN@ marker"));
+        assert!(unit.contains("api-token"));
+        assert!(!unit.contains("--insecure"));
         let script = include_str!("../../../scripts/install.sh");
         assert!(script.contains("^ExecStart=@BIN@ daemon"));
         assert!(script.contains("--with-mock"));
         assert!(!script.contains("s|@BIN@|"));
+        let release = include_str!("../../../install.sh");
+        assert!(release.contains("sha256sum"));
+        assert!(release.contains("x86_64-unknown-linux-gnu"));
+        assert!(release.contains("aarch64-unknown-linux-gnu"));
+        assert!(release.contains("/usr/local/bin"));
+        assert!(release.contains(".local/bin"));
     }
 
     #[test]
