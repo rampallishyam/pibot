@@ -10,8 +10,10 @@ worker_threads = 2
 # insecure = true
 # token = "replace-me"
 
-# ACP permission prompts are cancelled unless this is true. True lets an agent
-# use tools with nobody approving them.
+# false: pibot switches each ACP session to the agent's ask-first mode (when it
+# advertises one) and cancels every permission request. Agents without such a
+# mode, or that ignore requests, may still run tools unprompted. pibot does not
+# confine an agent's own tools to its workspace. true approves every request.
 auto_approve_permissions = false
 # Stop idle ACP subprocesses so a quiet Pi does not keep every CLI resident.
 # 0 keeps processes warm until the daemon exits.

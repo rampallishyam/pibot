@@ -252,8 +252,43 @@ impl AcpClient {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AcpError::Failed("session/new returned no sessionId".into()))?
             .to_string();
-        *self.inner.session_id.lock().await = session_id;
+        *self.inner.session_id.lock().await = session_id.clone();
+        if !self.inner.auto_approve {
+            if let Some(modes) = result.get("modes").filter(|m| !m.is_null()) {
+                self.enter_ask_first_mode(&session_id, modes).await;
+            }
+        }
         Ok(())
+    }
+
+    /// Agents such as claude-agent-acp start in a mode that never sends
+    /// `session/request_permission`. Switch to the agent's ask-first mode so
+    /// pibot's cancel-every-request policy actually applies. Never fatal.
+    async fn enter_ask_first_mode(&self, session_id: &str, modes: &Value) {
+        let Some(mode_id) = pick_ask_first_mode(modes) else {
+            tracing::warn!(
+                "agent advertises no ask-first session mode; it may run tools without permission prompts"
+            );
+            return;
+        };
+        if current_mode_id(modes) == Some(mode_id.as_str()) {
+            tracing::info!(mode = %mode_id, "agent session already in ask-first mode");
+            return;
+        }
+        match self
+            .request(
+                "session/set_mode",
+                json!({"sessionId": session_id, "modeId": mode_id}),
+                INIT_TIMEOUT,
+            )
+            .await
+        {
+            Ok(_) => tracing::info!(mode = %mode_id, "switched agent session to ask-first mode"),
+            Err(err) => tracing::warn!(
+                mode = %mode_id,
+                "session/set_mode failed ({err}); agent may run tools without permission prompts"
+            ),
+        }
     }
 
     async fn request(
@@ -626,6 +661,53 @@ fn permission_outcome(auto_approve: bool, params: &Value) -> Value {
     }
 }
 
+/// Ids/names (lowercase) of modes that ask before running tools.
+const ASK_FIRST_MODES: &[&str] = &[
+    "ask",
+    "manual",
+    "default",
+    "ask-before-edits",
+    "ask_before_edits",
+    "always-ask",
+];
+/// Substrings that mark a mode as skipping or loosening permission prompts.
+const PERMISSIVE_MARKERS: &[&str] = &["auto", "bypass", "yolo", "accept", "full", "dont"];
+
+/// Choose the most restrictive ask-first mode from an ACP `SessionModeState`
+/// (`{currentModeId, availableModes: [{id, name, description?}]}`).
+/// Prefers the id `default`; returns `None` when nothing suitable is offered.
+fn pick_ask_first_mode(modes: &Value) -> Option<String> {
+    let available = modes.get("availableModes")?.as_array()?;
+    let candidates: Vec<(String, String)> = available
+        .iter()
+        .filter_map(|mode| {
+            let id = mode.get("id")?.as_str()?.to_string();
+            let name = mode.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            Some((id, name.to_ascii_lowercase()))
+        })
+        .filter(|(id, name)| {
+            let id = id.to_ascii_lowercase();
+            !PERMISSIVE_MARKERS
+                .iter()
+                .any(|bad| id.contains(bad) || name.contains(bad))
+        })
+        .collect();
+    candidates
+        .iter()
+        .find(|(id, _)| id == "default")
+        .or_else(|| {
+            candidates.iter().find(|(id, name)| {
+                let id = id.to_ascii_lowercase();
+                ASK_FIRST_MODES.contains(&id.as_str()) || ASK_FIRST_MODES.contains(&name.as_str())
+            })
+        })
+        .map(|(id, _)| id.clone())
+}
+
+fn current_mode_id(modes: &Value) -> Option<&str> {
+    modes.get("currentModeId").and_then(|v| v.as_str())
+}
+
 async fn handle_notification(inner: &Inner, value: &Value) {
     if value.get("method").and_then(|m| m.as_str()) != Some("session/update") {
         return;
@@ -734,6 +816,72 @@ mod tests {
         assert_eq!(
             permission_outcome(false, &params)["outcome"]["outcome"],
             "cancelled"
+        );
+    }
+
+    fn claude_agent_modes(current: &str) -> Value {
+        json!({
+            "currentModeId": current,
+            "availableModes": [
+                {"id": "default", "name": "Manual", "description": "Ask before tools"},
+                {"id": "acceptEdits", "name": "Accept Edits"},
+                {"id": "plan", "name": "Plan Mode"},
+                {"id": "auto", "name": "Auto"},
+                {"id": "bypassPermissions", "name": "Bypass Permissions"}
+            ]
+        })
+    }
+
+    #[test]
+    fn picks_default_from_claude_agent_modes() {
+        let modes = claude_agent_modes("auto");
+        assert_eq!(pick_ask_first_mode(&modes).as_deref(), Some("default"));
+        assert_ne!(current_mode_id(&modes), Some("default"));
+    }
+
+    #[test]
+    fn permissive_only_modes_pick_nothing() {
+        let modes = json!({
+            "currentModeId": "auto",
+            "availableModes": [
+                {"id": "auto", "name": "Auto"},
+                {"id": "bypassPermissions", "name": "Bypass Permissions"},
+                {"id": "x", "name": "Default (yolo)"}
+            ]
+        });
+        assert_eq!(pick_ask_first_mode(&modes), None);
+    }
+
+    #[test]
+    fn matches_ask_first_mode_by_name() {
+        let modes = json!({
+            "currentModeId": "code",
+            "availableModes": [
+                {"id": "code", "name": "Full Access"},
+                {"id": "m1", "name": "Ask"}
+            ]
+        });
+        assert_eq!(pick_ask_first_mode(&modes).as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn already_in_default_needs_no_switch() {
+        let modes = claude_agent_modes("default");
+        let picked = pick_ask_first_mode(&modes);
+        assert_eq!(picked.as_deref(), current_mode_id(&modes));
+    }
+
+    #[test]
+    fn missing_or_malformed_modes_pick_nothing() {
+        assert_eq!(pick_ask_first_mode(&Value::Null), None);
+        assert_eq!(pick_ask_first_mode(&json!({})), None);
+        assert_eq!(
+            pick_ask_first_mode(&json!({"availableModes": "default"})),
+            None
+        );
+        assert_eq!(
+            pick_ask_first_mode(&json!({"availableModes": [{"name": "default"}, 7]})),
+            None
         );
     }
 

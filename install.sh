@@ -1,14 +1,16 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Install the latest pibot release binary.
 # Detects the CPU, downloads the matching build, checks its SHA-256, and
 # installs to /usr/local/bin when that directory is writable, otherwise
 # ~/.local/bin.
 #
+# POSIX sh: runs the same under dash (Debian, Raspberry Pi OS) and bash.
+#
 #   curl -fsSL https://raw.githubusercontent.com/rampallishyam/pibot/main/install.sh | sh
 #
 # PIBOT_VERSION=v0.1.0 selects a tag. PIBOT_REPO overrides the GitHub repo.
 # PREFIX=/opt installs to $PREFIX/bin.
-set -euo pipefail
+set -eu
 
 REPO="${PIBOT_REPO:-rampallishyam/pibot}"
 
@@ -29,32 +31,40 @@ case "$(uname -m)" in
     ;;
 esac
 
-if [[ -n "${PREFIX:-}" ]]; then
+if [ -n "${PREFIX:-}" ]; then
   bin_dir="${PREFIX}/bin"
-elif [[ -d /usr/local/bin && -w /usr/local/bin ]]; then
+elif [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
   bin_dir="/usr/local/bin"
 else
   bin_dir="${HOME}/.local/bin"
 fi
 
-if [[ -n "${PIBOT_VERSION:-}" ]]; then
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "${tmpdir}"' EXIT
+# dash skips the EXIT trap when killed by a signal; exit so cleanup runs.
+trap 'exit 1' HUP INT TERM
+
+if [ -n "${PIBOT_VERSION:-}" ]; then
   tag="${PIBOT_VERSION}"
 else
+  # No pipefail in POSIX sh: fetch to a file so a curl failure is caught.
+  api="https://api.github.com/repos/${REPO}/releases/latest"
+  if ! curl -fsSL "${api}" -o "${tmpdir}/latest.json"; then
+    echo "could not query ${api}" >&2
+    exit 1
+  fi
   tag="$(
-    curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" |
-      sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' |
-      head -n 1
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+      "${tmpdir}/latest.json" | head -n 1
   )"
 fi
-if [[ -z "${tag}" ]]; then
+if [ -z "${tag}" ]; then
   echo "could not find a pibot release in ${REPO}" >&2
   exit 1
 fi
 
 name="pibot-${target}"
 base="https://github.com/${REPO}/releases/download/${tag}"
-tmpdir="$(mktemp -d)"
-trap 'rm -rf "${tmpdir}"' EXIT
 
 echo "downloading ${tag} (${target})"
 curl -fsSL "${base}/${name}" -o "${tmpdir}/${name}"

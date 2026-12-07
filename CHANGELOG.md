@@ -7,10 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+Existing setups must be updated:
+
+- **The API token is now required.** Every route needs it, including `/api/health`, which returns 401 without it. Health checks, scripts and `curl` calls, monitoring, and bookmarked UI URLs must send `Authorization: Bearer <token>` or add `?access_token=<token>`.
+- **The CLI reads the token from `<data-dir>/api-token`.** If the daemon runs with `--data-dir`, set `PIBOT_DATA_DIR` or `data_dir` in the CLI's config to the same directory (or set `PIBOT_TOKEN`).
+- **`auto_approve_permissions` now defaults to false.** Set it to `true` explicitly if you relied on permission requests being approved.
+
 ### Security
 
 - API authentication is on by default for every bind address. The first start writes a random token to `<data-dir>/api-token` (mode `0600`) and the daemon requires it for the HTTP API, web UI, server-sent events, and websocket. `--insecure` or `insecure = true` is an explicit opt-out.
 - `auto_approve_permissions` now defaults to false, so ACP permission requests are cancelled unless you opt in.
+- With `auto_approve_permissions = false`, pibot now calls `session/set_mode` after `session/new` to switch the agent to its ask-first mode (for example `default` in claude-agent-acp, which otherwise starts in `auto` and never asks). If the agent advertises modes but none is ask-first, or `set_mode` fails, pibot logs a warning and continues. With `true`, the agent's mode is left alone.
+- Documented that pibot does not confine an ACP agent's own tools to its workspace; only pibot's filesystem handlers and `share` are path-confined.
+
+### Changed
+
+- `install.sh` is now POSIX `sh` and works with `curl ... | sh` on dash.
 
 ### Fixed
 

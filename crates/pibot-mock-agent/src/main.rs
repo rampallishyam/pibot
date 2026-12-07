@@ -5,6 +5,9 @@
 //! - `PIBOT_MOCK_FAIL=1` rejects every prompt with a rate-limit error
 //! - `PIBOT_MOCK_SLEEP_MS` pauses before answering
 //! - `PIBOT_MOCK_PERMISSION=1` asks `session/request_permission` first
+//!   (with `PIBOT_MOCK_MODES=1`, only while the session is in mode `default`)
+//! - `PIBOT_MOCK_MODES=1` advertises claude-agent-acp style session modes from
+//!   `session/new`, starting in `auto`, and accepts `session/set_mode`
 //! - `PIBOT_MOCK_CRASH_ONCE=/path` exits on the first prompt and answers after
 //!
 //! Prompt text:
@@ -12,6 +15,7 @@
 //! - `READ <path>` calls `fs/read_text_file`
 //! - `WRITE <path> <content>` calls `fs/write_text_file`
 //! - `HANDOFF <agent> <title>` emits a pibot handoff directive
+//! - `MODE` replies `mode:<currentModeId>` (`mode:none` without modes)
 //! - anything else is echoed as `ack: <text>`
 
 use std::env;
@@ -80,6 +84,8 @@ fn main() {
         reader: BufReader::new(io::stdin()),
         next_id: 1,
     };
+    let modes_enabled = env::var("PIBOT_MOCK_MODES").ok().as_deref() == Some("1");
+    let mut mode = modes_enabled.then(|| "auto".to_string());
     eprintln!("mock-acp-agent ready");
     while let Some(message) = io.recv() {
         if message.get("method").is_none() {
@@ -103,12 +109,34 @@ fn main() {
                     "agentInfo": {"name": "mock-acp-agent", "version": "0.1.0"}
                 }
             })),
-            "session/new" => io.send(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {"sessionId": "sess-mock"}
-            })),
-            "session/prompt" => handle_prompt(&mut io, id, &params),
+            "session/new" => {
+                let mut result = json!({"sessionId": "sess-mock"});
+                if let Some(current) = &mode {
+                    result["modes"] = json!({
+                        "currentModeId": current,
+                        "availableModes": MODES
+                            .iter()
+                            .map(|(id, name)| json!({"id": id, "name": name}))
+                            .collect::<Vec<_>>(),
+                    });
+                }
+                io.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            }
+            "session/set_mode" if mode.is_some() => {
+                let requested = params["modeId"].as_str().unwrap_or("");
+                if MODES.iter().any(|(id, _)| *id == requested) {
+                    eprintln!("mock-acp-agent: mode set to {requested}");
+                    mode = Some(requested.to_string());
+                    io.send(&json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+                } else {
+                    io.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32602, "message": format!("unknown mode: {requested}")}
+                    }));
+                }
+            }
+            "session/prompt" => handle_prompt(&mut io, id, &params, mode.as_deref()),
             _ => io.send(&json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -118,7 +146,17 @@ fn main() {
     }
 }
 
-fn handle_prompt(io: &mut Io, id: Value, params: &Value) {
+/// Session modes as advertised by `@agentclientprotocol/claude-agent-acp`.
+const MODES: &[(&str, &str)] = &[
+    ("default", "Manual"),
+    ("acceptEdits", "Accept Edits"),
+    ("plan", "Plan Mode"),
+    ("auto", "Auto"),
+    ("bypassPermissions", "Bypass Permissions"),
+];
+
+/// `mode` is `None` when modes are not advertised.
+fn handle_prompt(io: &mut Io, id: Value, params: &Value, mode: Option<&str>) {
     let session_id = params["sessionId"].as_str().unwrap_or("sess-mock");
     let raw = prompt_text(params);
     // pibot replays instructions on a fresh session. Commands are the new message.
@@ -150,7 +188,9 @@ fn handle_prompt(io: &mut Io, id: Value, params: &Value) {
     }
 
     let mut prefix = String::new();
-    if env::var("PIBOT_MOCK_PERMISSION").ok().as_deref() == Some("1") {
+    // Like real agents, only the ask-first mode requests permission.
+    let asks = matches!(mode, None | Some("default"));
+    if asks && env::var("PIBOT_MOCK_PERMISSION").ok().as_deref() == Some("1") {
         let result = io.rpc(
             "session/request_permission",
             json!({
@@ -169,7 +209,9 @@ fn handle_prompt(io: &mut Io, id: Value, params: &Value) {
         prefix = format!("permission:{option}\n");
     }
 
-    let body = if let Some(path) = text.strip_prefix("READ ") {
+    let body = if text == "MODE" {
+        format!("mode:{}", mode.unwrap_or("none"))
+    } else if let Some(path) = text.strip_prefix("READ ") {
         match io.rpc(
             "fs/read_text_file",
             json!({"sessionId": session_id, "path": path.trim()}),

@@ -110,7 +110,8 @@ The Grok block calls xAI's OpenAI-compatible API. The key is read from the envir
 - **Data** lives under `~/.local/share/pibot` (`$XDG_DATA_HOME/pibot`, or `$PIBOT_DATA_DIR`): `pibot.db` plus `workspaces/<name>/`.
 - **`max_concurrent_agents`** (default 2) queues turns instead of spawning every CLI at once.
 - **`idle_shutdown_secs`** (default 120) stops an ACP process that has gone quiet. The reaper wakes every `min(15s, idle/2)` (at least 1s). The next turn starts a fresh session and replays the stored conversation. `0` keeps processes warm.
-- **`auto_approve_permissions`** defaults to false: ACP `session/request_permission` is cancelled. Set it true only if you accept that tool asks are approved with nobody in the loop. A headless machine has no permission dialog.
+- **`auto_approve_permissions`** defaults to false: pibot switches each new ACP session to the agent's ask-first mode (`session/set_mode`, e.g. `default` for claude-agent-acp) when the agent advertises one, and cancels every `session/request_permission`. This only works if the agent honors modes and permission requests; an agent with no ask-first mode, or one that ignores requests, may still run tools unprompted (pibot logs a warning). `true` leaves the agent's mode alone and approves every request with nobody in the loop. A headless machine has no permission dialog.
+- **pibot does not sandbox agents.** An ACP agent's own tools (Bash, Write, and so on) are not confined to its workspace. Only pibot's `fs/read_text_file` / `fs/write_text_file` handlers and `share` are path-confined. Treat every agent as able to run arbitrary commands as the daemon's user; run the daemon as an unprivileged user or in a container if that matters.
 - If the active backend returns an error or a rate limit, pibot **switches that agent to its fallback**, keeps the workspace and the SQLite transcript, logs `backend.fallback`, and retries the turn once. After `fallback_cooldown_secs` (default 10 minutes) the next turn tries the primary again. `pibot agent reset NAME` or `POST /api/agents/NAME/reset-backend` switches back immediately. Agent list responses include `active_backend` (the backend in use) and `backend` (the configured primary).
 - Put secrets in the environment (`api_key_env`, `PIBOT_TOKEN`). The data directory is mode `0700`. The database, `-wal`, and `-shm` files are mode `0600`.
 - Workspaces default to `data_dir/workspaces/<name>`. An explicit path must be absolute after normalization, must not contain `..`, and must stay under the data directory unless `allow_any_workspace = true`. Paths under system directories such as `/etc`, `/proc`, `/sys`, `/dev`, and `/usr` are always rejected.
@@ -185,7 +186,7 @@ flowchart LR
 | Crate | Role |
 | --- | --- |
 | `pibot-core` | Agents, messages, tasks, handoff directives, fallback, run gate |
-| `pibot-acp` | ACP v1 client: spawn in its own process group, `initialize`, `session/new`, `session/prompt`, cancel, filesystem, permissions |
+| `pibot-acp` | ACP v1 client: spawn in its own process group, `initialize`, `session/new`, `session/set_mode`, `session/prompt`, cancel, filesystem, permissions |
 | `pibot-store` | SQLite via rusqlite (bundled), WAL, `synchronous=NORMAL` |
 | `pibot-daemon` | Tokio runtime, axum API, SSE, websocket, static UI, OpenAI backend, process supervision |
 | `pibot-cli` | `pibot` binary |
